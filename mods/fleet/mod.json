@@ -1,0 +1,1 @@
+{ "place": "none", "title": "Fleet", "palette": [{ "title": "Fleet dashboard", "command": "layout.switch", "args": { "name": "fleet" }, "words": "dashboard stats tokens" }] }

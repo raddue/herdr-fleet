@@ -1,0 +1,36 @@
+{
+  "id": "root",
+  "type": "column",
+  "background": "canvas",
+  "titlebar": "none",
+  "theme": { "light": "paper", "dark": "synthwave84" },
+  "terminal_padding": [14, 12],
+  "divider": { "width": 1, "color": "border", "hover": "accent" },
+  "children": [
+    { "id": "fleet-bar", "type": "block", "content": { "mod": "fleet", "props": { "part": "bar" } }, "size": { "px": 48 }, "window_drag": true },
+    {
+      "id": "fleet-view",
+      "type": "stack",
+      "active": "work",
+      "children": [
+        {
+          "id": "work",
+          "type": "row",
+          "children": [
+            {
+              "id": "work-main",
+              "type": "column",
+              "children": [
+                { "id": "work-head", "type": "block", "content": { "mod": "fleet", "props": { "part": "session" } }, "size": { "px": 136 } },
+                { "id": "work-agent", "type": "block", "content": { "agent": "focused" }, "background": "background", "border": { "width": 1, "color": "border" }, "radius": 10 }
+              ]
+            },
+            { "id": "work-side", "type": "block", "content": { "mod": "fleet", "props": { "part": "side" } }, "size": { "px": 380 }, "min": 300, "max": 560 }
+          ]
+        },
+        { "id": "stats", "type": "block", "content": { "mod": "fleet", "props": { "part": "stats" } } }
+      ]
+    },
+    { "id": "status", "type": "block", "content": { "mod": "workspace-status" }, "size": { "px": 28 } }
+  ]
+}
