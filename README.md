@@ -1,4 +1,4 @@
-# herdr-config
+# herdr-fleet
 
 My Herdr app setup: the Fleet dashboard (a `fleet` layout and mod) and the synthwave84 theme it uses in dark mode.
 
@@ -7,8 +7,8 @@ My Herdr app setup: the Fleet dashboard (a `fleet` layout and mod) and the synth
 Clone this repo, then copy the files into your Herdr app folder (`~/.config/herdr-app`, or `$HERDR_APP_HOME`). Don't overwrite a layout, mod or theme you already have with the same name.
 
 ```sh
-git clone git@github.com:raddue/herdr-config.git
-cd herdr-config
+git clone git@github.com:raddue/herdr-fleet.git
+cd herdr-fleet
 cp layouts/fleet.json ~/.config/herdr-app/layouts/
 cp themes/synthwave84.json ~/.config/herdr-app/themes/
 cp -r mods/fleet ~/.config/herdr-app/mods/
