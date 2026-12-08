@@ -37,7 +37,7 @@ const showView = (v) => { setShared(KEY_VIEW, v); run("layout.select", { stack: 
 const openAgent = (a) => { run("agent.focus", { terminal: a.address }); showView("work"); };
 // Pi runs fullscreen, so its transcript scrolls inside Pi, not in Herdr's scrollback.
 // Pi's own keys: ctrl+end follows the end, ctrl+shift+up jumps to the previous (= last) user message.
-const jumpToLast = (address) => exec("hc", ["keys", address, "ctrl+end", "ctrl+shift+up"]);
+const jumpToLast = (address) => exec("hc", ["keys", address, "ctrl+end", "ctrl+shift+up"]).catch(() => {});
 const cwdOf = (address) => terminals().find((x) => x.address === address)?.cwd ?? null;
 // agents() skips pane-less sub-agents (hc run children, e.g. a Khal's thanes); build them from terminals().
 const subsOf = (p) => terminals().filter((x) => x.parent === p.address && x.state === "live" && x.status)
@@ -78,7 +78,7 @@ const agentIn = (cwd) => (cwd ? agents().find((a) => a.app === "pi" && cwdOf(a.a
 
 // A PR row's click: opens only github.com links (the URL comes from gh output).
 const openPr = (p, view) => (p.url?.startsWith("https://github.com/")
-  ? () => exec("xdg-open", [p.url]).catch((e) => { view.err.github = String(e.message ?? e); }) : null);
+  ? () => exec(...{ macos: ["open", [p.url]], windows: ["explorer.exe", [p.url]] }[appWindow()?.platform] ?? ["xdg-open", [p.url]]).catch((e) => { view.err.github = String(e.message ?? e); }) : null);
 
 const short = (d) => `${MONTHS[+d.slice(5, 7) - 1]} ${+d.slice(8, 10)}`; // locale formatting is ignored here
 
@@ -177,7 +177,7 @@ export default class Fleet extends View {
   limitBars(t, compact) {
     const L = shared(KEY_LIMITS);
     if (!L) return [div().text_size(12).text_color(t.dim).child("Loading…")];
-    if (L.error && !L.accounts?.length) return [div().text_size(11).text_color(t.blocked).child(`9router: ${L.error}`)];
+    if (L.error && !L.accounts?.length) return [div().text_size(11).text_color(t.blocked).child(`Plan limits need a local 9router: ${L.error}`)];
     const rows = [];
     for (const acct of L.accounts) {
       const name = PROVIDER_NAME[acct.provider] ?? acct.provider;
@@ -694,6 +694,7 @@ export default class Fleet extends View {
     const title = "Strata incidents";
     if (!S) return this.card(t, "c-strata", title, this.waiting(t, "strata")).flex_1();
     const h = S.health;
+    if (!h && !S.starts && !S.events.length) return this.card(t, "c-strata", title, this.empty(t, "No Strata server or log found (optional).")).flex_1();
     const [now, c] = !h ? ["unreachable", t.blocked] : h.ok && h.loaded ? [`up · ${h.model ?? "model loaded"}`, t.done] : ["up · no model loaded", t.ansi3];
     return this.card(t, "c-strata", title, [
       h_flex().gap(8).items_center().child(div().w(8).h(8).rounded(4).bg(c)).child(div().text_size(12).text_color(c).child(`now: ${now}`))

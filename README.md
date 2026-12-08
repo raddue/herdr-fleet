@@ -1,38 +1,66 @@
 # herdr-fleet
 
-My Herdr app setup: the Fleet dashboard (a `fleet` layout and mod) and the synthwave84 theme it uses in dark mode.
+A dashboard for the [Herdr](https://herdr.dev) desktop app. It adds a `fleet` layout with two pages: Work, for the agent you're focused on, and Stats, for token use, plan limits, subagent runs and open GitHub work. The synthwave84 theme it uses in dark mode is included.
+
+It is built around [Pi](https://github.com/earendil-works/pi) agent sessions. Every data source is optional: a panel whose source is missing says so and the rest of the dashboard still works.
+
+## Requirements
+
+- Herdr desktop app (`herdr-app`), tested with 0.1.21
+- Python 3.9 or newer on `PATH` as `python3` (standard library only)
+- Linux for the CPU, RAM and disk panel, which reads `/proc`. Everything else is cross-platform but has only been run on Linux.
 
 ## Install
 
-Clone this repo, then copy the files into your Herdr app folder (`~/.config/herdr-app`, or `$HERDR_APP_HOME`). Don't overwrite a layout, mod or theme you already have with the same name.
-
 ```sh
-git clone git@github.com:raddue/herdr-fleet.git
+git clone https://github.com/raddue/herdr-fleet.git
 cd herdr-fleet
-cp layouts/fleet.json ~/.config/herdr-app/layouts/
-cp themes/synthwave84.json ~/.config/herdr-app/themes/
-cp -r mods/fleet ~/.config/herdr-app/mods/
-herdr-app check ~/.config/herdr-app/mods/fleet
+APP="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
+mkdir -p "$APP/layouts" "$APP/themes" "$APP/mods"
+cp layouts/fleet.json "$APP/layouts/"
+cp themes/synthwave84.json "$APP/themes/"
+cp -r mods/fleet "$APP/mods/"
+herdr-app check "$APP/mods/fleet"
 ```
 
-Open it from the command palette ("Fleet dashboard") or with `herdr-app do layout.switch '{"name":"fleet"}'`. "Back to Herdr" in its top bar returns to the main layout.
+The copy overwrites any layout, theme or mod you already have named `fleet` or `synthwave84`, so check first.
 
-## What Fleet reads
+Open it from the command palette ("Fleet dashboard") or run `herdr-app do layout.switch '{"name":"fleet"}'`. "Back to Herdr" in its top bar returns you to the layout you came from.
 
-The mod runs `mods/fleet/collect.py` (Python 3, stdlib only) and reads local data. Panels whose source is missing show an empty or unavailable state.
+To remove it, delete those three paths and `~/.cache/herdr-fleet/`.
 
-- Pi session logs under `~/.pi/agent/sessions`
-- Herdr's agents and terminals
-- `nvidia-smi`, `/proc` and disk usage for the machine panel
-- `gh` for open PRs and issues owned by the logged-in account
-- a local 9router gateway on `127.0.0.1:20128` for plan limits (reads its CLI token from `~/.9router`; the token is never printed or stored)
-- a Strata server on `127.0.0.1:8090` and its log under `~/repos/Strata/terminal/`
-- pi-subagents run records in `/tmp/pi-subagents-uid-<uid>/async-subagent-runs`
+## Data sources
 
-Caches go to `~/.cache/herdr-fleet/`.
+The mod runs `mods/fleet/collect.py`, which reads local files and services and prints JSON. It writes caches to `~/.cache/herdr-fleet/` and sends nothing off the machine except the `gh` calls below.
+
+| Panel | Source | Without it |
+| --- | --- | --- |
+| Tokens, session header, insights | Pi session logs in `~/.pi/agent/sessions` (`$PI_CODING_AGENT_DIR` is honored) | empty charts |
+| Agents list | Herdr's own agent and terminal list | always available |
+| This machine | `/proc`, disk usage, and `nvidia-smi` for VRAM | VRAM row hidden without an NVIDIA GPU |
+| GitHub, PRs going quiet | `gh` CLI, logged in; lists open PRs and issues you own | shows the `gh` error |
+| Plan limits, quota runway | a local [9router](https://github.com/decolua/9router) gateway, using the CLI token it keeps in `~/.9router` (never printed or stored) | "Plan limits need a local 9router" |
+| Missions | [pi-subagents](https://github.com/nicobailon/pi-subagents) async run records in its temp folder | empty |
+| Strata incidents | a local Strata model server's `/health` and log | "No Strata server or log found" |
+
+Clicking a session's last message jumps to it in Pi. That click runs `hc keys`, so it needs Herdr Core's `hc` on `PATH`.
+
+### Settings
+
+Defaults suit one particular machine. Override them with environment variables set where `herdr-app` starts:
+
+- `FLEET_9ROUTER_URL` (default `http://127.0.0.1:20128`) and `FLEET_9ROUTER_HOME` (default `~/.9router`)
+- `FLEET_STRATA_URL` (default `http://127.0.0.1:8090`) and `FLEET_STRATA_LOG` (default `~/repos/Strata/terminal/strata-qwen4-35b-a3b-compact.log`)
+- `PI_CODING_AGENT_DIR` and `PI_SUBAGENTS_TEMP_ROOT`, the same variables Pi and pi-subagents read
 
 ## Tests
 
 ```sh
 cd mods/fleet && python3 test_collect.py
 ```
+
+The last check renders the Strata card through `main.js` and needs Node 22 or newer; it is skipped when `node` is missing.
+
+## License
+
+MIT

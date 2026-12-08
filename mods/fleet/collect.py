@@ -6,7 +6,8 @@ Prints one JSON object. The mod runs it through exec().
 import hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 from datetime import datetime, timedelta
 
-SESSIONS = os.path.expanduser("~/.pi/agent/sessions")
+PI_DIR = os.path.expanduser(os.environ.get("PI_CODING_AGENT_DIR") or "~/.pi/agent")
+SESSIONS = os.path.join(PI_DIR, "sessions")
 CACHE = os.path.expanduser("~/.cache/herdr-fleet/usage.json")
 SESSION_CACHE = os.path.expanduser("~/.cache/herdr-fleet/session.json")
 GROUPS = {"cc": "claude", "anthropic": "claude", "cx": "codex", "openai": "codex", "openai-codex": "codex"}
@@ -200,6 +201,8 @@ def session(cwd, root=SESSIONS, cache=SESSION_CACHE):
 
 
 def system():
+    if not os.path.exists("/proc/stat"):
+        raise SystemExit("machine stats need Linux (/proc)")  # shortcut: Linux only; add psutil-free macOS/Windows readers if asked
     def cpu_times():
         with open("/proc/stat") as f:
             v = [int(x) for x in f.readline().split()[1:]]
@@ -260,8 +263,8 @@ def asks(cwds, root=SESSIONS, cache=SESSION_CACHE):
 
 
 
-NINEROUTER = "http://127.0.0.1:20128"
-NINEROUTER_HOME = os.path.expanduser("~/.9router")
+NINEROUTER = os.environ.get("FLEET_9ROUTER_URL", "http://127.0.0.1:20128")
+NINEROUTER_HOME = os.path.expanduser(os.environ.get("FLEET_9ROUTER_HOME", "~/.9router"))
 
 
 def ninerouter_get(path):
@@ -297,6 +300,9 @@ def limits(get=None):
     out = {"accounts": [], "error": None}
     try:
         conns = get("/api/providers").get("connections", [])
+    except FileNotFoundError:
+        out["error"] = "not set up (no 9router found)"
+        return out
     except Exception as e:
         out["error"] = str(e)[:200]
         return out
@@ -319,8 +325,8 @@ def limits(get=None):
     return out
 
 
-STRATA_LOG = os.path.expanduser("~/repos/Strata/terminal/strata-qwen4-35b-a3b-compact.log")
-STRATA = "http://127.0.0.1:8090"
+STRATA_LOG = os.path.expanduser(os.environ.get("FLEET_STRATA_LOG", "~/repos/Strata/terminal/strata-qwen4-35b-a3b-compact.log"))
+STRATA = os.environ.get("FLEET_STRATA_URL", "http://127.0.0.1:8090")
 
 def strata_health():
     import urllib.request
@@ -367,11 +373,14 @@ def strata(log=STRATA_LOG, health=None, cache=STRATA_CACHE):
         h = None
     return {"starts": e["starts"], "faults": e["faults"], "events": e["events"], "health": h}
 
-RUNS = f"/tmp/pi-subagents-uid-{os.getuid()}/async-subagent-runs"
+# Same location pi-subagents uses: $PI_SUBAGENTS_TEMP_ROOT, else <tmp>/pi-subagents-uid-<uid> (or the user name).
+_scope = f"uid-{os.getuid()}" if hasattr(os, "getuid") else os.environ.get("USERNAME") or os.environ.get("USER") or "user"
+RUNS = os.path.join(os.environ.get("PI_SUBAGENTS_TEMP_ROOT") or os.path.join(tempfile.gettempdir(), "pi-subagents-" + _scope),
+                    "async-subagent-runs")
 RUNS_CACHE = os.path.expanduser("~/.cache/herdr-fleet/runs.json")
 INSIGHTS_CACHE = os.path.expanduser("~/.cache/herdr-fleet/insights.json")
 LIMITS_HISTORY = os.path.expanduser("~/.cache/herdr-fleet/limits-history.json")
-MODELS = os.path.expanduser("~/.pi/agent/models.json")
+MODELS = os.path.join(PI_DIR, "models.json")
 CACHE_VERSION = 4  # bump when what a cache entry holds changes: older entries are rescanned
 STALE_MS = 15 * 60 * 1000  # a "running" run with no activity this long is shown as stale
 
@@ -444,6 +453,9 @@ def run_entry(d, old):
         if go is None:
             return e  # untouched since the last read: not opened
         data, nxt = read_from(ev, e["offset"] if go else 0)
+    except FileNotFoundError:  # removed after the stat: a status-only mission, as above
+        e.update(offset=0, head="", stat=None, steps={}, last=0)
+        return e
     except OSError:
         e["unread"] = True  # unreadable: keep what was read, shown as stale
         return e
@@ -465,7 +477,11 @@ def run_entry(d, old):
             except (ValueError, KeyError, TypeError, AttributeError, IndexError):
                 continue
     e["offset"] = nxt
-    e["head"] = head(ev, e["offset"])
+    try:
+        e["head"] = head(ev, e["offset"])
+    except OSError:  # gone or unreadable after the read: keep the steps, shown as stale, and reread next time
+        e.update(unread=True, stat=None)
+        return e
     e["stat"] = stat_id(est)  # identity seen; a half-written last line is resumed from offset once it grows
     return e
 

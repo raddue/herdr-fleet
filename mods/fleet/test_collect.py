@@ -581,7 +581,7 @@ with tempfile.TemporaryDirectory() as root:
 # main.js: new Stats kinds never show collector stderr; every PR link opens only github.com.
 js = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.js")).read()
 assert "Unavailable: ${this.err[kind]}" not in js
-assert js.count('exec("xdg-open"') == 1 and 'url?.startsWith("https://github.com/")' in js, "one guarded opener"
+assert js.count('"xdg-open"') == 1 and js.count("exec(") == js.count("exec(\"python3\"") + 2 and 'url?.startsWith("https://github.com/")' in js, "one guarded opener"
 
 print("ok 7")
 
@@ -677,6 +677,35 @@ with tempfile.TemporaryDirectory() as root:
     os.mkdir(uev)  # stat works, reading fails
     u = collect.missions(runs, rcache, now=mnow)["missions"][0]
     assert u["id"] == "U" and [l["outcome"] for l in u["lanes"]] == ["stale"] and u["outcome"] == "stale", u
+
+    # events.jsonl removed between stat and read: status-only, no stale lanes kept.
+    os.rmdir(uev)
+    run_dir(runs, "V", {"runId": "V", "mode": "single", "state": "running", "startedAt": T0 + 2, "lastActivityAt": T0 + 3_590_000, "cwd": "/x/v"},
+            [{"type": "subagent.step.started", "ts": T0 + 2, "runId": "V", "stepIndex": 0, "agent": "scout"}])
+    collect.missions(runs, rcache, now=mnow)
+    vev = os.path.join(runs, "V", "events.jsonl")
+    with open(vev, "a") as f:
+        f.write(line(type="subagent.step.started", ts=T0 + 3, runId="V", stepIndex=1, agent="scout"))
+    real_read, real_head = collect.read_from, collect.head
+    def gone(p, o):
+        raise FileNotFoundError(p)
+    collect.read_from = gone
+    try:
+        v = next(m for m in collect.missions(runs, rcache, now=mnow)["missions"] if m["id"] == "V")
+    finally:
+        collect.read_from = real_read
+    assert v["lanes"] == [], v
+    # head() failing after a successful read keeps the mission, shown as stale.
+    with open(vev, "a") as f:
+        f.write(line(type="subagent.step.started", ts=T0 + 4, runId="V", stepIndex=2, agent="scout"))
+    def denied(p, o):
+        raise PermissionError(p)
+    collect.head = denied
+    try:
+        v = next((m for m in collect.missions(runs, rcache, now=mnow)["missions"] if m["id"] == "V"), None)
+    finally:
+        collect.head = real_head
+    assert v and v["lanes"] and all(l["outcome"] == "stale" for l in v["lanes"]), v
 
     # TTFC follows the selected model (model_change), not the model a reply reports.
     td = os.path.join(root, "tt", "--x--")
