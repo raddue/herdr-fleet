@@ -200,21 +200,42 @@ def session(cwd, root=SESSIONS, cache=SESSION_CACHE):
             "tokens": e["total"], "turns": e["count"], "updated": os.path.getmtime(p), "asks": e["asks"]}
 
 
+def mac_cpu(top):
+    """CPU % from `top -l 2 -n 0`: the last sample (the first one counts since boot)."""
+    idle = re.findall(r"CPU usage:.*?([\d.]+)% idle", top)
+    return 100 - float(idle[-1])
+
+def mac_mem(vm_stat, total):
+    """(total, available) in KiB from `vm_stat` and hw.memsize bytes.
+    shortcut: available = free + inactive + speculative + purgeable pages, close to Activity Monitor's
+    pressure-free memory; read memory_pressure if exact parity matters."""
+    size = int(re.search(r"page size of (\d+) bytes", vm_stat).group(1))
+    pages = {k.strip(): int(v.strip().rstrip(".")) for k, v in re.findall(r"^(Pages [^:]+):\s+(\d+)\.?$", vm_stat, re.M)}
+    free = sum(pages.get("Pages " + k, 0) for k in ("free", "inactive", "speculative", "purgeable"))
+    return total // 1024, free * size // 1024
+
 def system():
-    if not os.path.exists("/proc/stat"):
-        raise SystemExit("machine stats need Linux (/proc)")  # shortcut: Linux only; add psutil-free macOS/Windows readers if asked
-    def cpu_times():
-        with open("/proc/stat") as f:
-            v = [int(x) for x in f.readline().split()[1:]]
-        return v[3] + v[4], sum(v)
-    i1, t1 = cpu_times()
-    time.sleep(0.25)
-    i2, t2 = cpu_times()
-    mem = {}
-    with open("/proc/meminfo") as f:
-        for l in f:
-            k, v = l.split(":")
-            mem[k] = int(v.split()[0])
+    if sys.platform == "darwin":
+        run = lambda *a: subprocess.run(a, capture_output=True, text=True, timeout=10, check=True).stdout
+        cpu = mac_cpu(run("top", "-l", "2", "-n", "0", "-s", "1"))
+        total, avail = mac_mem(run("vm_stat"), int(run("sysctl", "-n", "hw.memsize")))
+    elif os.path.exists("/proc/stat"):
+        def cpu_times():
+            with open("/proc/stat") as f:
+                v = [int(x) for x in f.readline().split()[1:]]
+            return v[3] + v[4], sum(v)
+        i1, t1 = cpu_times()
+        time.sleep(0.25)
+        i2, t2 = cpu_times()
+        cpu = 100 * (1 - (i2 - i1) / max(t2 - t1, 1))
+        mem = {}
+        with open("/proc/meminfo") as f:
+            for l in f:
+                k, v = l.split(":")
+                mem[k] = int(v.split()[0])
+        total, avail = mem["MemTotal"], mem["MemAvailable"]
+    else:
+        raise SystemExit("machine stats need Linux or macOS")
     du = shutil.disk_usage(os.path.expanduser("~"))
     vram = None  # first GPU's [used, total] MiB; None without nvidia-smi
     try:
@@ -226,9 +247,9 @@ def system():
     return {
         "vram": round(100 * vram[0] / vram[1], 1) if vram else None,
         "vram_gb": [round(vram[0] / 1024, 1), round(vram[1] / 1024, 1)] if vram else None,
-        "cpu": round(100 * (1 - (i2 - i1) / max(t2 - t1, 1)), 1),
-        "ram": round(100 * (1 - mem["MemAvailable"] / mem["MemTotal"]), 1),
-        "ram_gb": [round((mem["MemTotal"] - mem["MemAvailable"]) / 1048576, 1), round(mem["MemTotal"] / 1048576, 1)],
+        "cpu": round(cpu, 1),
+        "ram": round(100 * (1 - avail / total), 1),
+        "ram_gb": [round((total - avail) / 1048576, 1), round(total / 1048576, 1)],
         "disk": round(100 * du.used / du.total, 1),
         "load": os.getloadavg()[0],
         "cores": os.cpu_count(),
@@ -300,8 +321,8 @@ def limits(get=None):
     out = {"accounts": [], "error": None}
     try:
         conns = get("/api/providers").get("connections", [])
-    except FileNotFoundError:
-        out["error"] = "not set up (no 9router found)"
+    except FileNotFoundError:  # no 9router on this machine: the mod hides the limits panels
+        out["absent"] = True
         return out
     except Exception as e:
         out["error"] = str(e)[:200]

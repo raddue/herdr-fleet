@@ -766,4 +766,25 @@ console.log(JSON.stringify([await texts(ok), await texts({ code: 1, stdout: "", 
 else:
     print("skip: node not found, main.js error-state check not run")
 
+# macOS readers: the last top sample, and vm_stat pages that can be reclaimed.
+TOP = "CPU usage: 10.0% user, 5.0% sys, 85.0% idle\nCPU usage: 20.5% user, 9.5% sys, 70.0% idle\n"
+assert collect.mac_cpu(TOP) == 30.0
+VM = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               1000.
+Pages active:                             5000.
+Pages inactive:                           2000.
+Pages speculative:                         500.
+Pages wired down:                         3000.
+Pages purgeable:                           100.
+"""
+total, avail = collect.mac_mem(VM, 16 * 1024**3)
+assert total == 16 * 1024**2 and avail == 3600 * 16, (total, avail)
+# No 9router: limits says absent (the mod hides its panels), not an error.
+real = collect.NINEROUTER_HOME
+collect.NINEROUTER_HOME = "/nonexistent-9router"
+try:
+    assert collect.limits() == {"accounts": [], "error": None, "absent": True}
+finally:
+    collect.NINEROUTER_HOME = real
+
 print("ok 8")

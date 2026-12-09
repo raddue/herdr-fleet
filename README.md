@@ -8,7 +8,7 @@ It is built around [Pi](https://github.com/earendil-works/pi) agent sessions. Ev
 
 - Herdr desktop app (`herdr-app`), tested with 0.1.21
 - Python 3.9 or newer on `PATH` as `python3` (standard library only)
-- Linux for the CPU, RAM and disk panel, which reads `/proc`. Everything else is cross-platform but has only been run on Linux.
+- Linux or macOS. The machine panel reads `/proc` on Linux and `top`, `vm_stat` and `sysctl` on macOS. macOS support is untested on real hardware so far.
 
 ## Install
 
@@ -39,9 +39,11 @@ The mod runs `mods/fleet/collect.py`, which reads local files and services and p
 | Agents list | Herdr's own agent and terminal list | always available |
 | This machine | `/proc`, disk usage, and `nvidia-smi` for VRAM | VRAM row hidden without an NVIDIA GPU |
 | GitHub, PRs going quiet | `gh` CLI, logged in; lists open PRs and issues you own | shows the `gh` error |
-| Plan limits, quota runway | a local [9router](https://github.com/decolua/9router) gateway, using the CLI token it keeps in `~/.9router` (never printed or stored) | "Plan limits need a local 9router" |
+| Plan limits, quota runway | a local [9router](https://github.com/decolua/9router) gateway, using the CLI token it keeps in `~/.9router` (never printed or stored) | Plan limits, the runway card and the Refresh limits button are hidden |
 | Missions | [pi-subagents](https://github.com/nicobailon/pi-subagents) async run records in its temp folder | empty |
 | Strata incidents | a local Strata model server's `/health` and log | "No Strata server or log found" |
+
+The + in the Agents card opens Herdr's new-tab menu. A terminal or agent started from it shows on the Work page right away.
 
 Clicking a session's last message jumps to it in Pi. That click runs `hc keys`, so it needs Herdr Core's `hc` on `PATH`.
 

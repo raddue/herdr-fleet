@@ -27,6 +27,8 @@ const glow = (from, to, angle) => window.paint_path(RECT(), Background.linear_gr
 const alpha = (c, a) => (/^#[0-9a-f]{6}$/i.test(c) ? c + a : c);
 
 // The layout to return to: the one shown before the fleet, else main.
+// No 9router on this machine: plan limits and runway are hidden, not shown as errors.
+const noLimits = () => !!shared(KEY_LIMITS)?.absent;
 const backLayout = () => {
   const prev = shared("layout.previous");
   return typeof prev === "string" && prev !== "fleet" && layouts().includes(prev) ? prev : "main";
@@ -204,7 +206,10 @@ export default class Fleet extends View {
   current() {
     const all = agents();
     const id = focused()?.agent;
-    return all.find((a) => a.address === id) ?? all.flatMap(subsOf).find((a) => a.address === id) ?? all[0] ?? null;
+    const term = terminals().find((x) => x.address === id && x.state === "live"); // a plain shell started from +
+    return all.find((a) => a.address === id) ?? all.flatMap(subsOf).find((a) => a.address === id) ??
+      (term ? { address: id, status: "idle", app: term.agent ?? null, space_name: term.name ?? id, tab_name: term.where ?? "", pane_name: null, since: null } : null) ??
+      all[0] ?? null;
   }
 
   loadSession(cx) {
@@ -465,8 +470,8 @@ export default class Fleet extends View {
       .child(this.missionCard(t))
       .child(board)
       .child(h_flex().gap(12).items_start().child(github)
-        .child(v_flex().gap(12).w(340).flex_shrink_0().child(this.card(t, "c-lim", "Plan limits", this.limitBars(t, false))).child(system)))
-      .child(h_flex().gap(12).items_start().child(this.flightCard(t)).child(v_flex().w(340).flex_shrink_0().child(this.runwayCard(t))))
+        .child(v_flex().gap(12).w(340).flex_shrink_0().when(!noLimits(), (el) => el.child(this.card(t, "c-lim", "Plan limits", this.limitBars(t, false)))).child(system)))
+      .child(h_flex().gap(12).items_start().child(this.flightCard(t)).when(!noLimits(), (el) => el.child(v_flex().w(340).flex_shrink_0().child(this.runwayCard(t)))))
       .child(h_flex().gap(12).items_start().child(this.ttfcCard(t)).child(this.toolsCard(t)).child(this.cliffCard(t)))
       .child(h_flex().gap(12).items_start().child(this.roleCard(t)).child(this.cacheCard(t)))
       .child(h_flex().gap(12).items_start().child(this.strataCard(t)).child(this.quietCard(t)));
@@ -739,12 +744,13 @@ export default class Fleet extends View {
       .child(div().w(7).h(7).rounded(4).bg(t[st])).child(div().text_size(11).text_color(t.muted).child(`${label} ${n(st)}`));
     return v_flex().size_full().bg(t.canvas)
       .child(h_flex().flex_1().items_center().justify_between().px(16).gap(12)
+        .when(w?.platform === "macos" && !w.fullscreen, (el) => el.pl(84))
         .child(h_flex().gap(14).items_center()
           .child(div().text_size(20).font_weight(800).text_color(t.accent).child("FLEET"))
           .child(h_flex().gap(4).p(3).rounded(8).bg(t.surface).child(tab("work", "Work")).child(tab("stats", "Stats"))))
         .child(h_flex().gap(6).items_center()
           .child(chip("blocked", "Needs you")).child(chip("working", "Working")).child(chip("done", "Done"))
-          .child(this.button(t, "refresh", "Refresh limits", (cx) => this.loadLimits(cx, true)))
+          .when(!noLimits(), (el) => el.child(this.button(t, "refresh", "Refresh limits", (cx) => this.loadLimits(cx, true))))
           .child(this.button(t, "back", "Back to Herdr", () => run("layout.switch", { name: backLayout() })))
           .when(w?.buttons, (el) => el
             .child(this.button(t, "min", "−", () => run("window.minimize")))
@@ -774,7 +780,7 @@ export default class Fleet extends View {
         .child(div().w(12).h(12).rounded(6).bg(color[st]).when(st === "working", (el) => el.loop("opacity", { from: 0.35, to: 1, period: 1200 })))
         .child(div().text_size(22).font_weight(700).text_color(t.foreground).child(a.space_name))
         .child(div().text_size(13).text_color(t.muted).child(`${a.tab_name}${a.pane_name ? " · " + a.pane_name : ""}`))
-        .child(div().px(8).py(2).rounded(10).bg(alpha(color[st], "33")).text_size(11).font_weight(600).text_color(color[st]).child(`${label} · ${ago(a.since)}`))
+        .child(div().px(8).py(2).rounded(10).bg(alpha(color[st], "33")).text_size(11).font_weight(600).text_color(color[st]).child(a.since ? `${label} · ${ago(a.since)}` : label))
         .child(div().flex_1())
         .child(div().text_size(11).text_color(t.dim).child(`${a.address} · ${cwdOf(a.address) ?? ""}`)))
       .child(h_flex().gap(28).items_end()
@@ -790,7 +796,7 @@ export default class Fleet extends View {
         .child(stat("TURNS", s ? String(s.turns) : "–")))
       .child(div().id("sess-prompt").text_size(12).line_height("18px").text_color(t.muted).truncate()
         .when(!!s?.prompt && a.app === "pi", (el) => el.cursor_pointer().hover((x) => x.text_color(t.foreground)).tooltip("Jump to this message").on_click(() => jumpToLast(a.address)))
-        .child(s?.prompt ? `▸ ${s.prompt.replace(/\s+/g, " ")}` : got?.error ?? (a.app === "pi" ? "Loading session…" : `Not a Pi session (${a.app ?? "unknown"})`)));
+        .child(s?.prompt ? `▸ ${s.prompt.replace(/\s+/g, " ")}` : got?.error ?? (a.app === "pi" ? "Loading session…" : (a.app ? `Not a Pi session (${a.app})` : "Plain terminal, no agent running"))));
   }
 
   // Beside the session: every agent to switch between, plus the numbers that matter today.
@@ -843,13 +849,26 @@ export default class Fleet extends View {
           .text_size(16).text_color(t.accent).hover((x) => x.bg(alpha(t.accent, "33")))
           .tooltip("New agent, terminal or space")
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click(() => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))
+          .on_click((_e, cx) => { openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }); this.showNew(cx); })
           .child("+")))
       .child(this.tokCard(t, u))
-      .child(this.card(t, "sd-lim", "Plan limits", this.limitBars(t, true)))
+      .when(!noLimits(), (el) => el.child(this.card(t, "sd-lim", "Plan limits", this.limitBars(t, true))))
       .child(this.card(t, "sd-sys", "This machine",
         s ? [this.meter(t, "CPU", s.cpu), this.meter(t, "RAM", s.ram, `${s.ram_gb[0]} / ${s.ram_gb[1]} GB`),
           ...(s.vram_gb ? [this.meter(t, "VRAM", s.vram, `${s.vram_gb[0]} / ${s.vram_gb[1]} GB`)] : [])] : div().text_size(12).text_color(t.dim).child("Loading…")));
+  }
+
+  // The + menu starts terminals and agents in a tab of the main layout, out of sight here.
+  // Show whatever new terminal appears in the next minute in the Work page's block.
+  showNew(cx) {
+    const before = new Set(terminals().map((x) => x.address));
+    cx.spawn(async (cx) => {
+      for (let i = 0; i < 120; i++) {
+        await cx.sleep(500);
+        const fresh = terminals().find((x) => !before.has(x.address) && x.state === "live" && !x.parent);
+        if (fresh) { run("agent.focus", { terminal: fresh.address }); showView("work"); return; }
+      }
+    });
   }
 
   button(t, id, label, onClick) {

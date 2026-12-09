@@ -3,6 +3,7 @@
   "type": "column",
   "background": "canvas",
   "titlebar": "none",
+  "traffic_lights": [16, 18],
   "theme": { "light": "paper", "dark": "synthwave84" },
   "terminal_padding": [14, 12],
   "divider": { "width": 1, "color": "border", "hover": "accent" },
