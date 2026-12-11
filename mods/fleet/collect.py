@@ -829,6 +829,7 @@ def subruns(runs=RUNS, terms=TERMINALS_JSON, parent=ppid_of):
             t = json.load(f)
     except (OSError, ValueError):
         return {}
+    t = t.get("terminals", t) if isinstance(t, dict) else t  # {"next_id", "holder_pids", "terminals": {...}}
     by_pid = {}
     for x in (t.values() if isinstance(t, dict) else t):
         if isinstance(x, dict) and x.get("state") == "live" and x.get("pid"):

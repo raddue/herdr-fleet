@@ -802,5 +802,8 @@ json.dump({"a": {"address": "t1", "state": "live", "pid": "100"}, "b": {"address
 tree = {500: 300, 300: 100, 999: 1}
 assert collect.subruns(runs=d, terms=tj, parent=lambda p: tree.get(p, 0)) == {"t1": 1, "t2": 1}
 assert collect.subruns(runs=d + "/missing", terms=tj) == {}
+# Herdr Core's real file nests the terminals under "terminals", beside next_id and holder_pids.
+json.dump({"next_id": 9, "holder": None, "holder_pids": {"h": 1}, "terminals": json.load(open(tj))}, open(tj, "w"))
+assert collect.subruns(runs=d, terms=tj, parent=lambda p: tree.get(p, 0)) == {"t1": 1, "t2": 1}
 assert collect.ppid_of(os.getpid()) == os.getppid()
 print("ok 9")
