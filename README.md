@@ -43,7 +43,9 @@ The mod runs `mods/fleet/collect.py`, which reads local files and services and p
 | Missions | [pi-subagents](https://github.com/nicobailon/pi-subagents) async run records in its temp folder | empty |
 | Strata incidents | a local Strata model server's `/health` and log | "No Strata server or log found" |
 
-The + in the Agents card opens Herdr's new-tab menu. A terminal or agent started from it shows on the Work page right away.
+The + in the Agents card opens a plain terminal in a new space of its own, so renaming it never renames another agent's space. It shows under Terminals in the Agents card and on the Work page right away.
+
+A session counts as working while one of its Herdr workers or background pi-subagents runs is working. The Working and Needs you totals count every agent once, workers included.
 
 Clicking a session's last message jumps to it in Pi. That click runs `hc keys`, so it needs Herdr Core's `hc` on `PATH`.
 
@@ -54,6 +56,7 @@ Defaults suit one particular machine. Override them with environment variables s
 - `FLEET_9ROUTER_URL` (default `http://127.0.0.1:20128`) and `FLEET_9ROUTER_HOME` (default `~/.9router`)
 - `FLEET_STRATA_URL` (default `http://127.0.0.1:8090`) and `FLEET_STRATA_LOG` (default `~/repos/Strata/terminal/strata-qwen4-35b-a3b-compact.log`)
 - `PI_CODING_AGENT_DIR` and `PI_SUBAGENTS_TEMP_ROOT`, the same variables Pi and pi-subagents read
+- `FLEET_HERDR_TERMINALS` (default `~/.local/state/herdr-core/default/terminals.json`), where Herdr Core lists terminals and their program PIDs
 
 ## Tests
 

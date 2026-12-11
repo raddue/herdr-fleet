@@ -1,8 +1,8 @@
 // Fleet dashboard: live agents by Herdr status, 30 days of Pi activity and tokens,
 // open GitHub work and this machine's load. Data that is not live comes from collect.py.
-import { View, div, svg, PathBuilder, Background } from "gpui-kit";
+import { View, div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, terminals, theme, run, exec, appHome, checking, window as appWindow, layout, layouts, shared, setShared, focused, props, openOverlay } from "herdr";
+import { agents, terminals, spaces, panes, theme, run, exec, appHome, checking, window as appWindow, layout, layouts, shared, setShared, focused, props, openOverlay } from "herdr";
 
 const STATUSES = [
   { id: "blocked", label: "Needs you" },
@@ -42,6 +42,29 @@ const openAgent = (a) => { run("agent.focus", { terminal: a.address }); showView
 const jumpToLast = (address) => exec("hc", ["keys", address, "ctrl+end", "ctrl+shift+up"]).catch(() => {});
 const cwdOf = (address) => terminals().find((x) => x.address === address)?.cwd ?? null;
 // agents() skips pane-less sub-agents (hc run children, e.g. a Khal's thanes); build them from terminals().
+// Tab label as the main layout's sheet-tabs mod shows it: a given name, else the agent's live title, else the program.
+const tabLabel = (tab, lead) => {
+  const prog = lead?.program?.name, base = tab.named ? tab.name : prog ?? "Terminal";
+  if (!lead?.program?.agent || (tab.named && tab.name !== prog)) return base;
+  const live = (lead.title ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+  return live && live !== prog && !/^[~/]/.test(live) && !live.includes("@") ? live : base;
+};
+// Plain shells (no agent status, not a sub-agent): the Agents card lists them under Terminals.
+// Named "Space / tab" from the pane that shows it; terminals with no pane (detached) are left out.
+const plainTerms = () => {
+  const ps = panes(), sp = spaces();
+  return terminals().filter((x) => x.state === "live" && !x.status && !x.parent).flatMap((x) => {
+    const p = ps.find((q) => q.terminal === x.address);
+    const s = p && sp.find((q) => q.tabs.some((tb) => tb.id === p.tab));
+    if (!s) return [];
+    const tab = s.tabs.find((tb) => tb.id === p.tab);
+    return [{ address: x.address, status: "idle", app: x.agent ?? null, space_name: p.name ?? x.name ?? `${s.name} / ${tab.name}`, tab_name: "", pane_name: null, since: null, term: true }];
+  });
+};
+// Every agent, workers under orchestrators included: for the working / needs-you counts.
+const everyone = (all) => [...all, ...all.flatMap(subsOf)];
+// Counts use each agent's own status, so a parent busy only through its workers is not counted twice.
+const countOf = (all, st) => everyone(all).filter((a) => (needsYou(a) ? "blocked" : a.status) === st).length;
 const subsOf = (p) => terminals().filter((x) => x.parent === p.address && x.state === "live" && x.status)
   .map((x) => ({ address: x.address, status: x.status, app: x.agent ?? null, space_name: x.name ?? x.address, tab_name: `↳ ${p.space_name}`, pane_name: null, since: null, sub: true }));
 // Herdr shows a finished Pi as "done" even when it ended on a question, and Pi never reports
@@ -63,7 +86,10 @@ const untilText = (iso) => {
   return m < 60 ? `${m}m` : m < 1440 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${Math.floor(m / 1440)}d ${Math.floor((m % 1440) / 60)}h`;
 };
 const needsYou = (a) => a.status === "blocked" || ((a.status === "done" || a.status === "idle") && a.app === "pi" && !!shared(KEY_ASKS)?.[cwdOf(a.address)]);
-const statusOf = (a) => (needsYou(a) ? "blocked" : a.status);
+const KEY_SUBRUNS = "fleet.subruns"; // { address: n } live pi-subagents runs per terminal (collect.py subruns)
+// A session counts as working while it, a Herdr worker under it, or one of its background subagents is.
+const busyBelow = (a) => !a.sub && (subsOf(a).some((k) => k.status === "working") || (shared(KEY_SUBRUNS)?.[a.address] ?? 0) > 0);
+const statusOf = (a) => (needsYou(a) ? "blocked" : a.status !== "working" && busyBelow(a) ? "working" : a.status);
 
 // The Stats page's heavier collector kinds: read only while that page shows, at most once a minute.
 const STATS_KINDS = ["missions", "insights", "strata", "runway"];
@@ -102,10 +128,12 @@ export default class Fleet extends View {
     if (this.part === "bar") {
       // One copy (the bar) reads which Pi sessions ended on a question, for every part to use.
       this.loadAsks(cx);
+      this.loadSubruns(cx);
       this.loadLimits(cx);
       cx.timer.every(5000, (cx) => {
         if (!appWindow()?.visible) return;
         this.loadAsks(cx);
+        this.loadSubruns(cx);
         this.loadLimits(cx);
       });
       return;
@@ -141,6 +169,19 @@ export default class Fleet extends View {
       const cwd = cwdOf(this.current()?.address);
       this.load(k, cx, k === "insights" && cwd ? [cwd] : []);
     }
+  }
+
+  loadSubruns(cx) {
+    if (this.busy_subruns) return;
+    this.busy_subruns = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("python3", [this.script, "subruns"], { timeout: 30000 });
+        const next = r.code === 0 ? JSON.parse(r.stdout) : null;
+        if (next && JSON.stringify(next) !== JSON.stringify(shared(KEY_SUBRUNS) ?? {})) setShared(KEY_SUBRUNS, next);
+      } catch {}
+      this.busy_subruns = false;
+    });
   }
 
   loadAsks(cx) {
@@ -200,6 +241,30 @@ export default class Fleet extends View {
     }
     rows.push(div().text_size(10).text_color(t.dim).child(`read ${ago(L.at) === "now" ? "just now" : ago(L.at) + " ago"} · every 30 min`));
     return rows;
+  }
+
+  // Plan limits squeezed into the session header: one short bar per 5h/Weekly window, details on hover.
+  headerLimits(t) {
+    const L = shared(KEY_LIMITS);
+    if (!L?.accounts?.length) return div();
+    const items = [];
+    for (const acct of L.accounts) {
+      const name = PROVIDER_NAME[acct.provider] ?? acct.provider;
+      if (acct.error) continue;
+      for (const q of acct.quotas) {
+        if (q.label !== "5h" && q.label !== "Weekly") continue;
+        const pct = Math.max(0, Math.min(100, q.used));
+        const c = pct >= 90 ? t.blocked : pct >= 70 ? t.ansi3 : t.done;
+        items.push(h_flex().id(`hl-${acct.provider}-${q.label}`).gap(6).items_center().flex_none()
+          .tooltip(`${name} · ${q.label}: ${pct}% used, resets ${untilText(q.resetAt)} · read ${ago(L.at) === "now" ? "just now" : ago(L.at) + " ago"}`)
+          .child(div().text_size(11).text_color(t.muted).child(`${name} ${q.label}`))
+          .child(div().h(5).w(56).bg(t.raised).rounded(3)
+            .child(div().h_full().w(`${pct}%`).relative().rounded(3).child(glow(t.ansi6, c, 90))))
+          .child(div().text_size(11).font_weight(600).text_color(c).child(`${pct}%`))
+          .child(div().text_size(11).text_color(t.dim).child(`↻ ${untilText(q.resetAt)}`)));
+      }
+    }
+    return h_flex().id("hdr-limits").gap(16).items_center().flex_none().mr(8).children(items);
   }
 
   // The agent the Work page shows: the one agent.focus chose, else the first.
@@ -360,7 +425,7 @@ export default class Fleet extends View {
   renderStats() {
     const t = theme();
     const all = agents();
-    const color = { blocked: t.blocked, working: t.working, done: t.done, idle: t.idle };
+    const color = new Proxy({ blocked: t.blocked, working: t.working, done: t.done, idle: t.idle, error: t.blocked }, { get: (o, k) => o[k] ?? t.idle });
     const by = Object.fromEntries(STATUSES.map((s) => [s.id, all.filter((a) => statusOf(a) === s.id).sort((a, b) => (b.since ?? 0) - (a.since ?? 0))]));
     const u = this.usage;
     const days = u?.days ?? [];
@@ -391,9 +456,9 @@ export default class Fleet extends View {
 
     // ---- KPI row ----
     const kpis = h_flex().gap(12).flex_wrap()
-      .child(this.kpi(t, "k-work", "Agents working", String(by.working.length), `of ${all.length} agents`, t.working,
+      .child(this.kpi(t, "k-work", "Agents working", String(countOf(all, "working")), `of ${everyone(all).length} agents`, t.working,
         u && this.spark(t, days.slice(-14).map(turnDay), t.working)))
-      .child(this.kpi(t, "k-need", "Needs you", String(by.blocked.length), `${by.done.length} done, unseen`, by.blocked.length ? t.blocked : t.accent))
+      .child(this.kpi(t, "k-need", "Needs you", String(countOf(all, "blocked")), `${countOf(all, "done")} done, unseen`, countOf(all, "blocked") ? t.blocked : t.accent))
       .child(this.kpi(t, "k-turns", "Turns · 7d", u ? fmt(turns7) : "…", u ? `${turnsPrev ? Math.round(((turns7 - turnsPrev) / turnsPrev) * 100) : 0}% vs previous 7d` : "", t.ansi6,
         u && this.spark(t, days.slice(-14).map(turnDay), t.ansi4)))
       .child(this.kpi(t, "k-gh", "Open PRs", gh ? (gh.error ? "!" : `${gh.prs.length}${gh.prs.length >= 100 ? "+" : ""}`) : "…", gh ? (gh.error ? "GitHub error, see the card" : `${gh.issues.length}${gh.issues.length >= 100 ? "+" : ""} open issues`) : "", gh?.error ? t.blocked : t.ansi4))
@@ -745,10 +810,11 @@ export default class Fleet extends View {
     return v_flex().size_full().bg(t.canvas)
       .child(h_flex().flex_1().items_center().justify_between().px(16).gap(12)
         .when(w?.platform === "macos" && !w.fullscreen, (el) => el.pl(84))
-        .child(h_flex().gap(14).items_center()
-          .child(div().text_size(20).font_weight(800).text_color(t.accent).child("FLEET"))
-          .child(h_flex().gap(4).p(3).rounded(8).bg(t.surface).child(tab("work", "Work")).child(tab("stats", "Stats"))))
-        .child(h_flex().gap(6).items_center()
+        .child(h_flex().flex_1().min_w(0).gap(14).items_center()
+          .child(div().flex_none().text_size(20).font_weight(800).text_color(t.accent).child("FLEET"))
+          .child(h_flex().gap(4).p(3).rounded(8).bg(t.surface).child(tab("work", "Work")).child(tab("stats", "Stats")))
+          .child(this.spaceTabs(t)))
+        .child(h_flex().flex_none().gap(6).items_center()
           .child(chip("blocked", "Needs you")).child(chip("working", "Working")).child(chip("done", "Done"))
           .when(!noLimits(), (el) => el.child(this.button(t, "refresh", "Refresh limits", (cx) => this.loadLimits(cx, true))))
           .child(this.button(t, "back", "Back to Herdr", () => run("layout.switch", { name: backLayout() })))
@@ -759,11 +825,42 @@ export default class Fleet extends View {
       .child(div().h(2).w_full().relative().child(glow(t.accent, t.ansi6, 90)));
   }
 
+  // The shown terminal's space, as tabs: click one to show it here, × closes, + starts one.
+  spaceTabs(t) {
+    const allPanes = panes();
+    const curPane = allPanes.find((p) => p.terminal === this.current()?.address);
+    const space = spaces().find((s) => s.tabs.some((x) => x.id === curPane?.tab)) ?? spaces().find((s) => s.active);
+    if (!space) return div();
+    const stop = (_e, cx) => cx.stop_propagation();
+    const item = (c) => {
+      const lead = allPanes.find((p) => p.tab === c.id && p.program?.agent) ?? allPanes.find((p) => p.tab === c.id && p.terminal);
+      const on = c.id === curPane?.tab, ink = on ? t.accent : t.muted, prog = lead?.program;
+      return h_flex().id(`st-${c.id}`).gap(7).items_center().px(10).py(5).rounded(6).flex_none().text_size(12.5).cursor_pointer()
+        .text_color(ink).when(on, (el) => el.bg(t.raised).font_medium()).when(!on, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .tooltip(`${space.name} · tab ${c.index}`)
+        .on_mouse_down("left", stop)
+        .on_click(() => { run("tab.select", { id: c.id }); if (lead?.terminal) openAgent({ address: lead.terminal }); })
+        .when(Boolean(prog?.icon), (el) => el.child(prog.tint ? svg(prog.icon).size(14).text_color(ink) : image(prog.icon).size(14)))
+        .child(div().max_w(170).truncate().child(tabLabel(c, lead)))
+        .when(c.status === "working", (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)))
+        .when(c.status === "blocked" || c.status === "done", (el) => el.child(div().size(6).rounded(3).bg(t[c.status])))
+        .when(on, (el) => el.child(div().id(`st-close-${c.id}`).text_color(t.dim).hover((s) => s.text_color(t.foreground)).tooltip("Close tab")
+          .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); })
+          .child(svg("mods/pane/close.svg").size(12))));
+    };
+    return h_flex().id("space-tabs").min_w(0).gap(2).items_center().overflow_x_scroll()
+      .children(space.tabs.map(item))
+      .child(div().id("st-new").size(24).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.muted).cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("New tab").on_mouse_down("left", stop)
+        .on_click((_e, cx) => { run("space.select", { id: space.id }); openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }); this.showNew(cx); })
+        .child(svg("mods/workspace-chrome/plus.svg").size(15)));
+  }
+
   // Above the live session: who it is, what it runs, how full its context is.
   renderSession() {
     const t = theme();
     const a = this.current();
-    const color = { blocked: t.blocked, working: t.working, done: t.done, idle: t.idle };
+    const color = new Proxy({ blocked: t.blocked, working: t.working, done: t.done, idle: t.idle, error: t.blocked }, { get: (o, k) => o[k] ?? t.idle });
     const st = a ? statusOf(a) : null;
     const label = STATUSES.find((s) => s.id === st)?.label ?? "";
     const got = a && this.sessFor === a.address ? this.sess : null;
@@ -782,6 +879,7 @@ export default class Fleet extends View {
         .child(div().text_size(13).text_color(t.muted).child(`${a.tab_name}${a.pane_name ? " · " + a.pane_name : ""}`))
         .child(div().px(8).py(2).rounded(10).bg(alpha(color[st], "33")).text_size(11).font_weight(600).text_color(color[st]).child(a.since ? `${label} · ${ago(a.since)}` : label))
         .child(div().flex_1())
+        .when(!noLimits(), (el) => el.child(this.headerLimits(t)))
         .child(div().text_size(11).text_color(t.dim).child(`${a.address} · ${cwdOf(a.address) ?? ""}`)))
       .child(h_flex().gap(28).items_end()
         .child(stat("MODEL", model || (a.app ?? "?"), t.ansi6))
@@ -804,7 +902,7 @@ export default class Fleet extends View {
     const t = theme();
     const all = agents();
     const cur = this.current();
-    const color = { blocked: t.blocked, working: t.working, done: t.done, idle: t.idle };
+    const color = new Proxy({ blocked: t.blocked, working: t.working, done: t.done, idle: t.idle, error: t.blocked }, { get: (o, k) => o[k] ?? t.idle });
     const u = this.usage, s = this.sys;
     const days = u?.days ?? [];
     const tokDay = (d) => sum(u?.tokens?.[d]);
@@ -819,9 +917,9 @@ export default class Fleet extends View {
       h_flex().id(`sd-${a.address}`).gap(8).items_center().px(8).py(6).rounded(6).cursor_pointer().when(a.sub, (el) => el.ml(18).py(4))
         .when(a.address === cur?.address, (el) => el.bg(t.selected).border(1).border_color(alpha(t.accent, "88")))
         .hover((x) => x.bg(t.hover))
-        .tooltip(a.sub ? `${a.address} · show here` : `${a.address} · show here · right-click to rename`)
+        .tooltip(a.sub || a.term ? `${a.address} · show here` : `${a.address} · show here · right-click to rename`)
         .on_click(() => openAgent(a))
-        .when(!a.sub, (el) => el.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); run("space.rename", { id: a.space }); }))
+        .when(!a.sub && !a.term, (el) => el.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); run("space.rename", { id: a.space }); }))
         .child(div().w(7).h(7).rounded(4).flex_shrink_0().bg(color[statusOf(a)]))
         .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(a.space_name))
         .when(kids.length > 0, (el) => el.child(h_flex().id(`fold-${a.address}`).gap(3).items_center().px(5).py(1).rounded(4).flex_shrink_0()
@@ -831,31 +929,37 @@ export default class Fleet extends View {
           .on_click((_e, cx) => { cx.stop_propagation(); fold(a.address); })
           .child(svg(`mods/workspace-chrome/chevron-${folded[a.address] ? "right" : "down"}.svg`).size(10).text_color(t.accent))
           .child(div().text_size(11).text_color(color[kids.some((k) => k.status === "blocked") ? "blocked" : kids.some((k) => k.status === "working") ? "working" : "idle"]).child(String(kids.length)))))
-        .child(div().flex_shrink_0().text_size(11).text_color(t.dim).child(a.sub ? a.address : a.tab_name === a.space_name ? ago(a.since) : `${a.tab_name} · ${ago(a.since)}`));
+        .child(div().flex_shrink_0().text_size(11).text_color(t.dim).child(a.sub || a.term ? a.address : a.tab_name === a.space_name ? ago(a.since) : `${a.tab_name} · ${ago(a.since)}`));
     const rows = STATUSES.flatMap((st) => all.filter((a) => statusOf(a) === st.id).sort((a, b) => (b.since ?? 0) - (a.since ?? 0))
       .flatMap((a) => {
         const kids = subsOf(a);
         // A folded parent still shows a sub-agent that needs you.
         return [row(a, kids), ...kids.filter((k) => !folded[a.address] || k.status === "blocked").map((k) => row(k))];
       }));
+    // Plain terminals sit below the scrolling agent list, so a long list never pushes them out of view.
+    const terms = plainTerms().sort((a, b) => a.space_name.localeCompare(b.space_name));
+    const termBlock = terms.length ? [v_flex().gap(1).pt(6).border_t(1).border_color(alpha(t.accent, "30"))
+      .child(div().pt(4).pb(4).px(8).text_size(11).font_weight(600).text_color(t.ansi6).child(`TERMINALS · ${terms.length}`))
+      .children(terms.map((x) => row(x)))] : [];
     return v_flex().id("side-root").size_full().overflow_y_scrollbar().bg(t.canvas).p(12).pl(4).gap(10)
       .child(h_flex().gap(8)
-        .child(mini("NEEDS YOU", String(all.filter((a) => statusOf(a) === "blocked").length), t.blocked))
-        .child(mini("WORKING", String(all.filter((a) => statusOf(a) === "working").length), t.working))
+        .child(mini("NEEDS YOU", String(countOf(all, "blocked")), t.blocked))
+        .child(mini("WORKING", String(countOf(all, "working")), t.working))
         .child(mini("TOKENS TODAY", u ? fmt(tokDay(today)) : "…", t.ansi3)))
       .child(this.card(t, "sd-agents", `Agents · ${all.length}`,
-        v_flex().id("sd-scroll").gap(1).max_h(480).overflow_y_scrollbar().children(rows),
+        // No height cap: the whole list shows, and the side column scrolls to reach the cards below.
+        [v_flex().id("sd-scroll").gap(1).children(rows), ...termBlock],
         div().id("sd-new").w(22).h(22).flex().items_center().justify_center().rounded(6).cursor_pointer()
           .text_size(16).text_color(t.accent).hover((x) => x.bg(alpha(t.accent, "33")))
-          .tooltip("New agent, terminal or space")
+          .tooltip("New terminal in its own space")
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => { openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }); this.showNew(cx); })
+          // Its own space, so renaming it never renames another agent's space.
+          .on_click((_e, cx) => { run("space.new", { focus: false }); this.showNew(cx); })
           .child("+")))
-      .child(this.tokCard(t, u))
-      .when(!noLimits(), (el) => el.child(this.card(t, "sd-lim", "Plan limits", this.limitBars(t, true))))
       .child(this.card(t, "sd-sys", "This machine",
         s ? [this.meter(t, "CPU", s.cpu), this.meter(t, "RAM", s.ram, `${s.ram_gb[0]} / ${s.ram_gb[1]} GB`),
-          ...(s.vram_gb ? [this.meter(t, "VRAM", s.vram, `${s.vram_gb[0]} / ${s.vram_gb[1]} GB`)] : [])] : div().text_size(12).text_color(t.dim).child("Loading…")));
+          ...(s.vram_gb ? [this.meter(t, "VRAM", s.vram, `${s.vram_gb[0]} / ${s.vram_gb[1]} GB`)] : [])] : div().text_size(12).text_color(t.dim).child("Loading…")))
+      .child(this.tokCard(t, u));
   }
 
   // The + menu starts terminals and agents in a tab of the main layout, out of sight here.

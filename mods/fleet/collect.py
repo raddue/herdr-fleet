@@ -809,11 +809,59 @@ def runway(hist=LIMITS_HISTORY, now=None):
         r["n"], r["of"] = same.index(r["key"]) + 1, len(same)
     return out
 
+TERMINALS_JSON = os.path.expanduser(os.environ.get("FLEET_HERDR_TERMINALS") or "~/.local/state/herdr-core/default/terminals.json")
+LIVE_RUN = {"queued", "pending", "running"}
+
+
+def ppid_of(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def subruns(runs=RUNS, terms=TERMINALS_JSON, parent=ppid_of):
+    """Live pi-subagents async runs per Herdr terminal: {address: count}.
+    A run's owner is the Pi process that launched it; walk its parents up to a terminal's program."""
+    try:
+        with open(terms) as f:
+            t = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    by_pid = {}
+    for x in (t.values() if isinstance(t, dict) else t):
+        if isinstance(x, dict) and x.get("state") == "live" and x.get("pid"):
+            by_pid[int(x["pid"])] = x["address"]
+    out = {}
+    try:
+        names = os.listdir(runs)
+    except OSError:
+        return {}
+    for name in names:
+        try:
+            with open(os.path.join(runs, name, "status.json")) as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if st.get("state") not in LIVE_RUN:
+            continue
+        pid = (st.get("completionOwnerProcess") or {}).get("pid")
+        for _ in range(12):
+            if not pid or pid <= 1:
+                break
+            if pid in by_pid:
+                out[by_pid[pid]] = out.get(by_pid[pid], 0) + 1
+                break
+            pid = parent(pid)
+    return out
+
+
 if __name__ == "__main__":
     out = (session(sys.argv[2]) if sys.argv[1] == "session" else asks(sys.argv[2:]) if sys.argv[1] == "asks" else
            insights(cwds=sys.argv[2:]) if sys.argv[1] == "insights" else
            {"usage": usage, "system": system, "github": github, "limits": limits, "missions": missions,
-            "insights": insights, "strata": strata, "runway": runway}[sys.argv[1]]())
+            "insights": insights, "strata": strata, "runway": runway, "subruns": subruns}[sys.argv[1]]())
     if sys.argv[1] == "limits":
         try:
             record_limits(out)

@@ -732,9 +732,9 @@ const el = () => new Proxy(function () {}, { get: (_t, k) => k === "child" ? (x)
   : (...a) => (k === "when" && a[0] ? a[1](el()) : el()), apply: () => el() });
 globalThis.__el = el;
 const stubs = {
-  "gpui-kit": "const el = globalThis.__el; export class View {}; export const div = el, svg = el; export const PathBuilder = el(); export const Background = el();",
+  "gpui-kit": "const el = globalThis.__el; export class View {}; export const div = el, svg = el, image = el; export const PathBuilder = el(); export const Background = el();",
   "gpui-base": "const el = globalThis.__el; export const v_flex = el, h_flex = el;",
-  "herdr": "export const exec = (...a) => globalThis.__exec(...a); const n = () => null; export const agents = () => [], terminals = () => [], " +
+  "herdr": "export const exec = (...a) => globalThis.__exec(...a); const n = () => null; export const agents = () => [], terminals = () => [], spaces = () => [], panes = () => [], " +
     "theme = () => new Proxy({}, { get: () => '#112233' }), run = n, appHome = () => '', checking = () => true, window = n, layout = n, layouts = () => [], " +
     "shared = n, setShared = n, focused = n, props = () => ({}), openOverlay = n;",
 };
@@ -788,3 +788,19 @@ finally:
     collect.NINEROUTER_HOME = real
 
 print("ok 8")
+
+
+# subruns: a live pi-subagents run counts toward the Herdr terminal whose program launched it.
+d = tempfile.mkdtemp()
+for i, (state, pid) in enumerate([("running", 500), ("complete", 500), ("queued", 700), ("running", 999)]):
+    os.makedirs(f"{d}/r{i}")
+    json.dump({"state": state, "completionOwnerProcess": {"pid": pid}}, open(f"{d}/r{i}/status.json", "w"))
+os.makedirs(f"{d}/broken")
+tj = f"{d}/terminals.json"
+json.dump({"a": {"address": "t1", "state": "live", "pid": "100"}, "b": {"address": "t2", "state": "live", "pid": "700"},
+           "c": {"address": "t3", "state": "finished", "pid": "999"}}, open(tj, "w"))
+tree = {500: 300, 300: 100, 999: 1}
+assert collect.subruns(runs=d, terms=tj, parent=lambda p: tree.get(p, 0)) == {"t1": 1, "t2": 1}
+assert collect.subruns(runs=d + "/missing", terms=tj) == {}
+assert collect.ppid_of(os.getpid()) == os.getppid()
+print("ok 9")
