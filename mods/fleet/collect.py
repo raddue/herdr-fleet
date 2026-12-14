@@ -3,7 +3,7 @@
 python3 collect.py usage | system | github
 Prints one JSON object. The mod runs it through exec().
 """
-import hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
+import glob, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 from datetime import datetime, timedelta
 
 PI_DIR = os.path.expanduser(os.environ.get("PI_CODING_AGENT_DIR") or "~/.pi/agent")
@@ -27,7 +27,8 @@ def project(cwd):
 
 def new_entry():
     return {"offset": 0, "head": "", "project": None, "tokens": {}, "turns": {},
-            "total": 0, "count": 0, "model": None, "thinking": None, "context": 0, "prompt": None, "asks": False}
+            "total": 0, "count": 0, "model": None, "thinking": None, "context": 0, "prompt": None, "asks": False,
+            "last_id": None, "codex_total": 0}  # last Claude message id counted; Codex's running total
 
 
 def fresh(e, path, size):
@@ -69,13 +70,83 @@ def text_of(content):
     return " ".join(c.get("text", "") for c in content or [] if isinstance(c, dict) and c.get("type") == "text")
 
 
-def scan(path, entry):
+CLAUDE_DIR = os.path.expanduser("~/.claude/projects")
+CODEX_DIR = os.path.expanduser("~/.codex/sessions")
+OTHERS = [(CLAUDE_DIR, "claude"), (CODEX_DIR, "codex")]  # Claude Code and Codex session logs, read next to Pi's
+
+
+def typed(content):
+    """What the person typed in a Claude Code user message: its text, not a tool result."""
+    if isinstance(content, list):
+        content = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return content.strip() if isinstance(content, str) and not content.lstrip().startswith("<") else None
+
+
+def scan_other(kind, raw, entry):
+    """One line of a Claude Code or Codex session log. Claude: an assistant message's four token counts,
+    once per message id (a message is logged once per content block). Codex: the growth of its running total."""
+    if kind == "claude":
+        if all(key not in raw for key in (b'"usage"', b'"cwd"', b'"user"')):
+            return
+        o = json.loads(raw)
+        if entry["project"] is None and o.get("cwd"):
+            entry["project"] = project(o["cwd"])
+        if o.get("type") == "user" and not o.get("isMeta") and not o.get("isSidechain"):
+            entry["prompt"] = typed(o["message"].get("content")) or entry["prompt"]
+        if o.get("type") != "assistant":
+            return
+        m = o["message"]
+        if m.get("model") == "<synthetic>" or (m.get("id") and m["id"] == entry["last_id"]):
+            return
+        entry["last_id"] = m.get("id")
+        u = m["usage"]
+        n = sum(int(u.get(k) or 0) for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+        model = m.get("model")
+    else:
+        if b'"token_count"' not in raw and b'"session_meta"' not in raw and b'"user_message"' not in raw and b'"turn_context"' not in raw:
+            return
+        o = json.loads(raw)
+        p = o["payload"]
+        if o.get("type") == "session_meta":
+            entry["project"] = entry["project"] or project(p.get("cwd") or "")
+            return
+        if o.get("type") == "turn_context":
+            entry["model"] = p.get("model") or entry["model"]
+            return
+        if p.get("type") == "user_message":
+            entry["prompt"] = (p.get("message") or "").strip() or entry["prompt"]
+            return
+        info = p.get("info")
+        if p.get("type") != "token_count" or not isinstance(info, dict):
+            return
+        total = int(info["total_token_usage"]["total_tokens"])
+        n, entry["codex_total"] = total - entry["codex_total"], max(total, entry["codex_total"])
+        if n <= 0:
+            return
+        model = None
+    d = datetime.fromisoformat(o["timestamp"].replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
+    day = entry["tokens"].setdefault(d, {})
+    day[kind] = day.get(kind, 0) + n
+    entry["turns"][d] = entry["turns"].get(d, 0) + 1
+    entry["total"] += n
+    entry["count"] += 1
+    entry["context"] = n
+    entry["model"] = model or entry["model"]
+
+
+def scan(path, entry, kind="pi"):
     """Read complete lines from entry['offset'] on; add to entry's buckets."""
     with open(path, "rb") as f:
         f.seek(entry["offset"])
         data = f.read()
     end = data.rfind(b"\n") + 1  # a half-written last line waits for the next run
     for raw in data[:end].splitlines():
+        if kind != "pi":
+            try:
+                scan_other(kind, raw, entry)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                pass
+            continue
         if b'"cwd"' in raw and entry["project"] is None:
             try:
                 o = json.loads(raw)
@@ -119,13 +190,13 @@ def scan(path, entry):
     entry["head"] = head(path, entry["offset"])
 
 
-def usage(root=SESSIONS, cache=CACHE, now=None, days=30):
+def usage(root=SESSIONS, cache=CACHE, now=None, days=30, others=()):
     now = now or time.time()
     today = datetime.fromtimestamp(now).astimezone().date()
     window = [(today - timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
     old = load(cache)
     new, tokens, activity = {}, {}, {}
-    for dirpath, _, files in os.walk(root):
+    for base, kind, dirpath, files in ((b, k, dp, fs) for b, k in [(root, "pi"), *others] for dp, _, fs in os.walk(b)):
         for name in files:
             if not name.endswith(".jsonl"):
                 continue
@@ -139,7 +210,7 @@ def usage(root=SESSIONS, cache=CACHE, now=None, days=30):
             e = fresh(old.get(p), p, st.st_size)
             if e["offset"] < st.st_size:
                 try:
-                    scan(p, e)
+                    scan(p, e, kind)
                 except OSError:
                     continue
             new[p] = e
@@ -175,24 +246,48 @@ def save(cache, data):
         raise
 
 
-def session(cwd, root=SESSIONS, cache=SESSION_CACHE):
-    """The Pi session for a working folder: model, context, last prompt, totals.
-    shortcut: Pi does not expose which file a live process writes, so this takes the newest
-    session in the folder; two Pi sessions in one folder show the busier one."""
-    # Pi's folder name for a cwd: drop the leading slash, then / \\ : become "-".
-    folder = os.path.join(root, "--" + re.sub(r"[/\\:]", "-", re.sub(r"^[/\\]", "", cwd)) + "--")
+def session_files(kind, root, cwd):
+    """Candidate session logs for a working folder, any order."""
+    if kind == "pi":
+        # Pi's folder name for a cwd: drop the leading slash, then / \\ : become "-".
+        folder = os.path.join(root, "--" + re.sub(r"[/\\:]", "-", re.sub(r"^[/\\]", "", cwd)) + "--")
+    elif kind == "claude":
+        folder = os.path.join(root, re.sub(r"[^A-Za-z0-9]", "-", cwd))  # Claude Code's folder name for a cwd
+    else:
+        # Codex files its logs by date; the folder is in each log's first line. Look at the 200 newest.
+        every = [os.path.join(d, n) for d, _, fs in os.walk(root) for n in fs if n.endswith(".jsonl")]
+        out = []
+        for f in sorted(every, key=os.path.getmtime, reverse=True)[:200]:
+            try:
+                with open(f, "rb") as h:
+                    meta = json.loads(h.readline())
+                if meta["payload"]["cwd"] == cwd:
+                    out.append(f)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        return out
     try:
-        files = [os.path.join(folder, n) for n in os.listdir(folder) if n.endswith(".jsonl")]
+        return [os.path.join(folder, n) for n in os.listdir(folder) if n.endswith(".jsonl")]
     except OSError:
-        files = []
+        return []
+
+
+def session(cwd, root=None, cache=SESSION_CACHE, app="pi"):
+    """The session for a working folder: model, context, last prompt, totals. app is the agent's
+    program: pi (default), claude-code or codex.
+    shortcut: neither Pi nor the others expose which file a live process writes, so this takes the
+    newest session in the folder; two sessions in one folder show the busier one."""
+    kind = {"claude-code": "claude", "codex": "codex"}.get(app, "pi")
+    root = root or {"pi": SESSIONS, "claude": CLAUDE_DIR, "codex": CODEX_DIR}[kind]
+    files = session_files(kind, root, cwd)
     if not files:
-        return {"error": f"no Pi session for {cwd}"}
+        return {"error": f"no {'Pi' if kind == 'pi' else app} session for {cwd}"}
     p = max(files, key=os.path.getmtime)
     old = load(cache)
     size = os.path.getsize(p)
     e = fresh(old.get(p), p, size)
     if e["offset"] < size:
-        scan(p, e)
+        scan(p, e, kind)
     if e != old.get(p):
         save(cache, {k: v for k, v in old.items() if os.path.exists(k)} | {p: e})
     return {"file": p, "id": os.path.basename(p).rsplit("_", 1)[-1][:-6], "model": e["model"],
@@ -200,42 +295,70 @@ def session(cwd, root=SESSIONS, cache=SESSION_CACHE):
             "tokens": e["total"], "turns": e["count"], "updated": os.path.getmtime(p), "asks": e["asks"]}
 
 
-def mac_cpu(top):
-    """CPU % from `top -l 2 -n 0`: the last sample (the first one counts since boot)."""
-    idle = re.findall(r"CPU usage:.*?([\d.]+)% idle", top)
-    return 100 - float(idle[-1])
+def parse_top_cpu(text):
+    """CPU busy % from the last "CPU usage:" line of `top -l 2` (the first sample is since boot)."""
+    idle = re.findall(r"CPU usage:.*?([\d.]+)% idle", text)
+    if not idle:
+        raise ValueError("no CPU usage line")
+    return round(100 - float(idle[-1]), 1)
 
-def mac_mem(vm_stat, total):
-    """(total, available) in KiB from `vm_stat` and hw.memsize bytes.
-    shortcut: available = free + inactive + speculative + purgeable pages, close to Activity Monitor's
-    pressure-free memory; read memory_pressure if exact parity matters."""
-    size = int(re.search(r"page size of (\d+) bytes", vm_stat).group(1))
-    pages = {k.strip(): int(v.strip().rstrip(".")) for k, v in re.findall(r"^(Pages [^:]+):\s+(\d+)\.?$", vm_stat, re.M)}
-    free = sum(pages.get("Pages " + k, 0) for k in ("free", "inactive", "speculative", "purgeable"))
-    return total // 1024, free * size // 1024
 
-def system():
+def parse_vm_stat(text):
+    """Bytes available to apps from `vm_stat`: free + inactive + speculative + purgeable pages."""
+    page = re.search(r"page size of (\d+) bytes", text)
+    pages = [re.search(rf"^Pages {k}:\s+(\d+)", text, re.M) for k in ("free", "inactive", "speculative")]
+    if not page or not all(pages):
+        raise ValueError("unrecognised vm_stat output")
+    purgeable = re.search(r"^Pages purgeable:\s+(\d+)", text, re.M)
+    return (sum(int(p.group(1)) for p in pages) + (int(purgeable.group(1)) if purgeable else 0)) * int(page.group(1))
+
+
+def parse_pmset(text):
+    """Battery from `pmset -g batt`: {pct, state, minutes left or to full}. None without a battery;
+    minutes is None while macOS has no estimate ("(no estimate)", or 0:00 before it settles)."""
+    m = re.search(r"(\d+)%;\s*([^;]+?)\s*(?:;\s*(?:(\d+):(\d+) remaining|\(no estimate\)))?\s+present", text)
+    if not m:
+        return None
+    minutes = int(m.group(3)) * 60 + int(m.group(4)) if m.group(3) else None
+    return {"pct": int(m.group(1)), "state": m.group(2), "minutes": minutes or None}
+
+
+def battery():
+    try:
+        if sys.platform == "darwin":
+            return parse_pmset(subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5, check=True).stdout)
+        b = next(p for p in sorted(glob.glob("/sys/class/power_supply/BAT*")))  # shortcut: Linux gets percent and state, no ETA
+        with open(b + "/capacity") as f, open(b + "/status") as g:
+            return {"pct": int(f.read()), "state": g.read().strip().lower(), "minutes": None}
+    except (OSError, subprocess.SubprocessError, ValueError, StopIteration):
+        return None
+
+
+def cpu_mem():
+    """(cpu busy %, MemAvailable kB, MemTotal kB). /proc on Linux, top/vm_stat/sysctl on macOS."""
     if sys.platform == "darwin":
         run = lambda *a: subprocess.run(a, capture_output=True, text=True, timeout=10, check=True).stdout
-        cpu = mac_cpu(run("top", "-l", "2", "-n", "0", "-s", "1"))
-        total, avail = mac_mem(run("vm_stat"), int(run("sysctl", "-n", "hw.memsize")))
-    elif os.path.exists("/proc/stat"):
-        def cpu_times():
-            with open("/proc/stat") as f:
-                v = [int(x) for x in f.readline().split()[1:]]
-            return v[3] + v[4], sum(v)
-        i1, t1 = cpu_times()
-        time.sleep(0.25)
-        i2, t2 = cpu_times()
-        cpu = 100 * (1 - (i2 - i1) / max(t2 - t1, 1))
-        mem = {}
-        with open("/proc/meminfo") as f:
-            for l in f:
-                k, v = l.split(":")
-                mem[k] = int(v.split()[0])
-        total, avail = mem["MemTotal"], mem["MemAvailable"]
-    else:
-        raise SystemExit("machine stats need Linux or macOS")
+        cpu = parse_top_cpu(run("top", "-l", "2", "-n", "0", "-s", "1"))
+        return cpu, parse_vm_stat(run("vm_stat")) // 1024, int(run("sysctl", "-n", "hw.memsize")) // 1024
+    if not os.path.exists("/proc/stat"):
+        raise SystemExit("machine stats need Linux (/proc) or macOS")  # shortcut: no Windows reader
+    def cpu_times():
+        with open("/proc/stat") as f:
+            v = [int(x) for x in f.readline().split()[1:]]
+        return v[3] + v[4], sum(v)
+    i1, t1 = cpu_times()
+    time.sleep(0.25)
+    i2, t2 = cpu_times()
+    mem = {}
+    with open("/proc/meminfo") as f:
+        for l in f:
+            k, v = l.split(":")
+            mem[k] = int(v.split()[0])
+    return 100 * (1 - (i2 - i1) / max(t2 - t1, 1)), mem["MemAvailable"], mem["MemTotal"]
+
+
+def system():
+    cpu, avail, total = cpu_mem()
     du = shutil.disk_usage(os.path.expanduser("~"))
     vram = None  # first GPU's [used, total] MiB; None without nvidia-smi
     try:
@@ -251,6 +374,7 @@ def system():
         "ram": round(100 * (1 - avail / total), 1),
         "ram_gb": [round((total - avail) / 1048576, 1), round(total / 1048576, 1)],
         "disk": round(100 * du.used / du.total, 1),
+        "battery": battery(),
         "load": os.getloadavg()[0],
         "cores": os.cpu_count(),
     }
@@ -315,18 +439,46 @@ def quota_label(key):
     return key
 
 
-def limits(get=None):
-    """Plan limits (5h, weekly) per active OAuth account, as 9router's Quota page shows them."""
+WIDGET_FILE = os.path.expanduser(os.environ.get("FLEET_USAGE_WIDGET_FILE") or
+                                 "~/Library/Application Support/com.usagewidget.app/usage-current.json")
+
+
+def widget_limits(path=WIDGET_FILE):
+    """Monthly plan use from the Usage Widget's usage-current.json (macOS menu bar app), in limits()'s shape.
+    None when the file is missing or unreadable. Percent and reset only: dollar figures stay out of the UI."""
+    try:
+        with open(path) as f:
+            w = json.load(f)
+        out = {"accounts": [], "error": None}
+        for p in ("claude", "codex"):
+            v = w.get(p)
+            if not isinstance(v, dict) or v.get("status") == "hidden":
+                continue
+            acct = {"provider": p, "key": hashlib.sha256(("fleet-widget:" + p).encode()).hexdigest()[:10],
+                    "plan": None, "quotas": [], "error": None}
+            if v.get("status") == "ok" and isinstance(v.get("percent_used"), (int, float)):
+                acct["quotas"].append({"label": "Monthly", "used": round(v["percent_used"], 1), "resetAt": v.get("resets_on")})
+            else:
+                acct["error"] = "usage widget has no figure (" + str(v.get("status")) + ")"
+            out["accounts"].append(acct)
+        return out if out["accounts"] else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def limits(get=None, widget=WIDGET_FILE):
+    """Plan limits (5h, weekly) per active OAuth account, as 9router's Quota page shows them.
+    Without a reachable 9router, falls back to the Usage Widget's monthly figures."""
     get = get or ninerouter_get
     out = {"accounts": [], "error": None}
     try:
         conns = get("/api/providers").get("connections", [])
     except FileNotFoundError:  # no 9router on this machine: the mod hides the limits panels
         out["absent"] = True
-        return out
+        return widget_limits(widget) or out
     except Exception as e:
         out["error"] = str(e)[:200]
-        return out
+        return widget_limits(widget) or out
     for c in conns:
         if not c.get("isActive") or c.get("authType") != "oauth":
             continue  # API-key providers have no plan limits
@@ -815,9 +967,13 @@ LIVE_RUN = {"queued", "pending", "running"}
 
 def ppid_of(pid):
     try:
+        if sys.platform == "darwin":
+            result = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True,
+                                    text=True, timeout=5, check=True)
+            return int(result.stdout)
         with open(f"/proc/{pid}/stat") as f:
             return int(f.read().rsplit(")", 1)[1].split()[1])
-    except (OSError, ValueError, IndexError):
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return 0
 
 
@@ -859,9 +1015,9 @@ def subruns(runs=RUNS, terms=TERMINALS_JSON, parent=ppid_of):
 
 
 if __name__ == "__main__":
-    out = (session(sys.argv[2]) if sys.argv[1] == "session" else asks(sys.argv[2:]) if sys.argv[1] == "asks" else
+    out = (session(sys.argv[2], app=(sys.argv[3] if len(sys.argv) > 3 else "pi")) if sys.argv[1] == "session" else asks(sys.argv[2:]) if sys.argv[1] == "asks" else
            insights(cwds=sys.argv[2:]) if sys.argv[1] == "insights" else
-           {"usage": usage, "system": system, "github": github, "limits": limits, "missions": missions,
+           {"usage": lambda: usage(others=OTHERS), "system": system, "github": github, "limits": limits, "missions": missions,
             "insights": insights, "strata": strata, "runway": runway, "subruns": subruns}[sys.argv[1]]())
     if sys.argv[1] == "limits":
         try:
