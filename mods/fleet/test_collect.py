@@ -68,6 +68,28 @@ with tempfile.TemporaryDirectory() as root:
     open(cache, "w").write("garbage")
     assert collect.usage(root, cache, now=now)["tokens"][d7]["claude"] == 101
 
+# macOS readers parse real tool output (fixtures are verbatim `top -l 2` and `vm_stat`).
+top = "CPU usage: 12.88% user, 11.75% sys, 75.36% idle \nCPU usage: 11.52% user, 6.87% sys, 81.59% idle \n"
+assert collect.parse_top_cpu(top) == 18.4, collect.parse_top_cpu(top)  # last sample, not since-boot
+vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:      100.\nPages active:    5.\nPages inactive:  200.\nPages speculative: 50.\n"
+assert collect.parse_vm_stat(vm) == (100 + 200 + 50) * 16384, collect.parse_vm_stat(vm)
+# Battery from `pmset -g batt`: percent, state, minutes left (None when macOS has no estimate yet).
+batt = lambda body: "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=22675555)\t" + body + " present: true\n"
+assert collect.parse_pmset(batt("87%; discharging; 4:32 remaining")) == {"pct": 87, "state": "discharging", "minutes": 272}
+assert collect.parse_pmset(batt("12%; discharging; (no estimate)")) == {"pct": 12, "state": "discharging", "minutes": None}
+assert collect.parse_pmset(batt("30%; discharging; 0:00 remaining")) == {"pct": 30, "state": "discharging", "minutes": None}  # still calculating
+assert collect.parse_pmset(batt("55%; charging; 1:10 remaining")) == {"pct": 55, "state": "charging", "minutes": 70}
+assert collect.parse_pmset(batt("100%; charged; 0:00 remaining")) == {"pct": 100, "state": "charged", "minutes": None}
+assert collect.parse_pmset("Now drawing from 'AC Power'\n") is None  # desktop Mac: no battery
+for bad in ("", "garbage"):
+    for fn in (collect.parse_top_cpu, collect.parse_vm_stat):
+        try:
+            fn(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError((fn.__name__, bad))
+
 # System numbers are sane.
 s = collect.system()
 assert 0 <= s["cpu"] <= 100 and 0 < s["ram"] <= 100 and 0 < s["disk"] <= 100, s
@@ -170,7 +192,66 @@ assert g["quotas"] == [] and "timed out" in g["error"], g
 assert "me@example.com" not in json.dumps(L)  # account emails stay out of the UI
 assert c["key"] != x["key"] and re.fullmatch(r"[0-9a-f]{10}", c["key"]) and c["key"] != "c1", L  # opaque per-account key, not the raw id
 assert collect.limits(get=fake_get)["accounts"][0]["key"] == c["key"]  # stable across reads
-assert collect.limits(get=lambda p: (_ for _ in ()).throw(OSError("refused")))["error"]
+assert collect.limits(get=lambda p: (_ for _ in ()).throw(OSError("refused")), widget="/nonexistent")["error"]
+
+# ---- tokens from Claude Code and Codex logs ----
+with tempfile.TemporaryDirectory() as tmp:
+    cl, cx, cache = os.path.join(tmp, "claude", "-Users-me-software-factory"), os.path.join(tmp, "codex", "2026", "12", "07"), os.path.join(tmp, "c.json")
+    os.makedirs(cl); os.makedirs(cx)
+    now = datetime.fromisoformat("2026-12-07T23:00:00+00:00").timestamp()
+    d7 = day("2026-12-07T10:00:00Z")
+    def cc(ts, mid, i, o, cw=0, cr=0, model="claude-opus-5-5", kind="assistant"):
+        return line(type=kind, timestamp=ts, cwd="/Users/me/software-factory",
+                    message={"id": mid, "role": kind, "model": model,
+                             "usage": {"input_tokens": i, "output_tokens": o, "cache_creation_input_tokens": cw, "cache_read_input_tokens": cr}})
+    cp = os.path.join(cl, "s.jsonl")
+    with open(cp, "w") as f:
+        f.write(cc("2026-12-07T10:00:00Z", "m1", 2, 10, 100, 1000))  # 1112
+        f.write(cc("2026-12-07T10:00:01Z", "m1", 2, 10, 100, 1000))  # same message, second content block: counted once
+        f.write(cc("2026-12-07T10:00:02Z", "m2", 1, 5))              # 6
+        f.write(cc("2026-12-07T10:00:03Z", "m3", 0, 0, model="<synthetic>"))  # not a model call
+        f.write(cc("2026-12-07T10:00:04Z", "u1", 99, 99, kind="user"))  # only assistant lines count
+    def tc(ts, total):
+        return line(timestamp=ts, type="event_msg", payload={"type": "token_count", "info": {"total_token_usage": {"total_tokens": total}}})
+    xp = os.path.join(cx, "rollout-a.jsonl")
+    with open(xp, "w") as f:
+        f.write(line(timestamp="2026-12-07T09:00:00Z", type="session_meta", payload={"cwd": "/Users/me/pathfinder"}))
+        f.write(tc("2026-12-07T09:01:00Z", 100))
+        f.write(tc("2026-12-07T09:01:01Z", 100))  # repeated event: no new tokens
+        f.write(line(timestamp="2026-12-07T09:01:02Z", type="event_msg", payload={"type": "token_count", "info": None}))
+        f.write(tc("2026-12-07T09:02:00Z", 250))
+    out = collect.usage(os.path.join(tmp, "none"), cache, now=now, others=[(os.path.join(tmp, "claude"), "claude"), (os.path.join(tmp, "codex"), "codex")])
+    assert out["tokens"][d7] == {"claude": 1118, "codex": 250}, out
+    assert out["activity"][d7] == {"software-factory": 2, "pathfinder": 2}, out  # project from cwd, not the folder name
+    # Appended lines are added once, including a repeat of the last message id across the read boundary.
+    with open(cp, "a") as f:
+        f.write(cc("2026-12-07T10:00:05Z", "m2", 1, 5))
+        f.write(cc("2026-12-07T10:00:06Z", "m4", 1, 1))
+    with open(xp, "a") as f:
+        f.write(tc("2026-12-07T09:03:00Z", 300))
+    out = collect.usage(os.path.join(tmp, "none"), cache, now=now, others=[(os.path.join(tmp, "claude"), "claude"), (os.path.join(tmp, "codex"), "codex")])
+    assert out["tokens"][d7] == {"claude": 1120, "codex": 300}, out
+    assert collect.usage(os.path.join(tmp, "none"), cache, now=now)["tokens"] == {}  # no others: nothing read from them
+
+# ---- plan limits from the usage widget (no 9router) ----
+with tempfile.TemporaryDirectory() as tmp:
+    wf = os.path.join(tmp, "usage-current.json")
+    gone = lambda p: (_ for _ in ()).throw(FileNotFoundError(p))
+    assert collect.limits(get=gone, widget=wf)["absent"], "no 9router or widget file: hide plan limits"
+    open(wf, "w").write(json.dumps({"schema_version": 1, "written_at": "2026-12-09T16:14:05Z",
+        "claude": {"status": "ok", "percent_used": 13.51675, "resets_on": "2027-01-01T00:00:00Z", "used": 1622.01},
+        "codex": {"status": "ok", "percent_used": 1.7164, "resets_on": "2027-01-01T00:00:00Z"},
+        "other": {"status": "ok", "percent_used": 5}}))  # unknown providers are not shown
+    W = collect.limits(get=gone, widget=wf)
+    assert W["error"] is None and [a["provider"] for a in W["accounts"]] == ["claude", "codex"], W
+    assert [(q["label"], q["used"], q["resetAt"]) for q in W["accounts"][0]["quotas"]] == [("Monthly", 13.5, "2027-01-01T00:00:00Z")], W
+    assert W["accounts"][0]["key"] != W["accounts"][1]["key"] and "1622" not in json.dumps(W), W  # dollar amounts stay out
+    open(wf, "w").write(json.dumps({"claude": {"status": "unavailable"}, "codex": {"status": "ok", "percent_used": 2, "resets_on": "x"}}))
+    W = collect.limits(get=gone, widget=wf)
+    assert W["accounts"][0]["error"] and not W["accounts"][0]["quotas"] and W["accounts"][1]["quotas"], W  # a dash, not 0%
+    open(wf, "w").write("garbage")
+    assert collect.limits(get=gone, widget=wf)["absent"], "corrupt widget file: hide plan limits"
+    assert collect.limits(get=fake_get, widget=wf)["accounts"][0]["quotas"][0]["label"] == "5h"  # 9router wins when it works
 
 print("ok 2")
 
@@ -581,7 +662,10 @@ with tempfile.TemporaryDirectory() as root:
 # main.js: new Stats kinds never show collector stderr; every PR link opens only github.com.
 js = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.js")).read()
 assert "Unavailable: ${this.err[kind]}" not in js
-assert js.count('"xdg-open"') == 1 and js.count("exec(") == js.count("exec(\"python3\"") + 2 and 'url?.startsWith("https://github.com/")' in js, "one guarded opener"
+calls = re.findall(r'(?<![\w.])exec\(("[^"]+"|\.\.\.)', js)
+assert calls.count("...") == 1 and set(calls) == {'"python3"', '"hc"', "..."}, calls
+assert js.count('"xdg-open"') == 1 and 'url?.startsWith("https://github.com/")' in js, "one guarded opener"
+assert sorted(re.findall(r'exec\("hc", \["([^"]+)"', js)) == ["keys", "keys", "read"]
 
 print("ok 7")
 
@@ -766,29 +850,13 @@ console.log(JSON.stringify([await texts(ok), await texts({ code: 1, stdout: "", 
 else:
     print("skip: node not found, main.js error-state check not run")
 
-# macOS readers: the last top sample, and vm_stat pages that can be reclaimed.
-TOP = "CPU usage: 10.0% user, 5.0% sys, 85.0% idle\nCPU usage: 20.5% user, 9.5% sys, 70.0% idle\n"
-assert collect.mac_cpu(TOP) == 30.0
-VM = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
-Pages free:                               1000.
-Pages active:                             5000.
-Pages inactive:                           2000.
-Pages speculative:                         500.
-Pages wired down:                         3000.
-Pages purgeable:                           100.
-"""
-total, avail = collect.mac_mem(VM, 16 * 1024**3)
-assert total == 16 * 1024**2 and avail == 3600 * 16, (total, avail)
 # No 9router: limits says absent (the mod hides its panels), not an error.
 real = collect.NINEROUTER_HOME
 collect.NINEROUTER_HOME = "/nonexistent-9router"
 try:
-    assert collect.limits() == {"accounts": [], "error": None, "absent": True}
+    assert collect.limits(widget="/nonexistent-fleet-widget") == {"accounts": [], "error": None, "absent": True}
 finally:
     collect.NINEROUTER_HOME = real
-
-print("ok 8")
-
 
 # subruns: a live pi-subagents run counts toward the Herdr terminal whose program launched it.
 d = tempfile.mkdtemp()
@@ -806,4 +874,36 @@ assert collect.subruns(runs=d + "/missing", terms=tj) == {}
 json.dump({"next_id": 9, "holder": None, "holder_pids": {"h": 1}, "terminals": json.load(open(tj))}, open(tj, "w"))
 assert collect.subruns(runs=d, terms=tj, parent=lambda p: tree.get(p, 0)) == {"t1": 1, "t2": 1}
 assert collect.ppid_of(os.getpid()) == os.getppid()
+
+# Session header for Claude Code and Codex logs: model, context, tokens, turns, last prompt.
+with tempfile.TemporaryDirectory() as tmp:
+    cl, cx, cache = os.path.join(tmp, "claude"), os.path.join(tmp, "codex"), os.path.join(tmp, "s.json")
+    d = os.path.join(cl, "-mnt-x-demo")
+    os.makedirs(d)
+    use = lambda i, o, c, r: {"input_tokens": i, "output_tokens": o, "cache_creation_input_tokens": c, "cache_read_input_tokens": r}
+    with open(os.path.join(d, "a.jsonl"), "w") as f:
+        f.write(line(type="user", cwd="/mnt/x/demo", timestamp="2026-12-07T10:00:00Z", message={"role": "user", "content": "fix the build"}))
+        f.write(line(type="assistant", timestamp="2026-12-07T10:00:05Z", message={"id": "m1", "model": "claude-opus-5-5", "usage": use(1, 2, 3, 4)}))
+        f.write(line(type="user", timestamp="2026-12-07T10:00:06Z", message={"role": "user", "content": [{"type": "tool_result", "content": "ok"}]}))  # not typed by the person
+        f.write(line(type="user", timestamp="2026-12-07T10:00:08Z", message={"role": "user", "content": "try a clean build"}))
+        f.write(line(type="assistant", timestamp="2026-12-07T10:00:09Z", message={"id": "m2", "model": "claude-opus-5-5", "usage": use(10, 20, 30, 40)}))
+    s = collect.session("/mnt/x/demo", root=cl, cache=cache, app="claude-code")
+    assert s["model"] == "claude-opus-5-5" and s["context"] == 100 and s["tokens"] == 110 and s["turns"] == 2, s
+    assert s["prompt"] == "try a clean build", s
+    assert collect.session("/nope", root=cl, cache=cache, app="claude-code") == {"error": "no claude-code session for /nope"}
+
+    d = os.path.join(cx, "2026", "12", "07")
+    os.makedirs(d)
+    tc = lambda total: line(type="event_msg", timestamp="2026-12-07T10:00:09Z", payload={"type": "token_count", "info": {"total_token_usage": {"total_tokens": total}}})
+    with open(os.path.join(d, "rollout-a.jsonl"), "w") as f:
+        f.write(line(type="session_meta", timestamp="2026-12-07T10:00:00Z", payload={"cwd": "/mnt/x/demo"}))
+        f.write(line(type="turn_context", timestamp="2026-12-07T10:00:01Z", payload={"model": "gpt-6.1-sol"}))
+        f.write(line(type="event_msg", timestamp="2026-12-07T10:00:02Z", payload={"type": "user_message", "message": "run the review"}))
+        f.write(tc(500))
+        f.write(tc(1200))
+    with open(os.path.join(d, "rollout-b.jsonl"), "w") as f:  # another folder's log must not be picked
+        f.write(line(type="session_meta", timestamp="2026-12-07T10:00:00Z", payload={"cwd": "/mnt/x/other"}))
+    s = collect.session("/mnt/x/demo", root=cx, cache=cache, app="codex")
+    assert s["model"] == "gpt-6.1-sol" and s["prompt"] == "run the review" and s["tokens"] == 1200 and s["turns"] == 2 and s["context"] == 700, s
+
 print("ok 9")

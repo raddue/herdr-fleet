@@ -2,13 +2,13 @@
 
 A dashboard for the [Herdr](https://herdr.dev) desktop app. It adds a `fleet` layout with two pages: Work, for the agent you're focused on, and Stats, for token use, plan limits, subagent runs and open GitHub work. The synthwave84 theme it uses in dark mode is included.
 
-It is built around [Pi](https://github.com/earendil-works/pi) agent sessions. Every data source is optional: a panel whose source is missing says so and the rest of the dashboard still works.
+The Work page reads session details from Pi, Claude Code and Codex. Every data source is optional: a panel whose source is missing says so and the rest of the dashboard still works.
 
 ## Requirements
 
 - Herdr desktop app (`herdr-app`), tested with 0.1.21
 - Python 3.9 or newer on `PATH` as `python3` (standard library only)
-- Linux or macOS. The machine panel reads `/proc` on Linux and `top`, `vm_stat` and `sysctl` on macOS. macOS support is untested on real hardware so far.
+- Linux or macOS. The CPU, RAM and disk panel reads `/proc` on Linux and `top`, `vm_stat` and `sysctl` on macOS. Windows is not supported.
 
 ## Install
 
@@ -35,11 +35,13 @@ The mod runs `mods/fleet/collect.py`, which reads local files and services and p
 
 | Panel | Source | Without it |
 | --- | --- | --- |
-| Tokens, session header, insights | Pi session logs in `~/.pi/agent/sessions` (`$PI_CODING_AGENT_DIR` is honored) | empty charts |
+| Tokens | Claude Code logs in `~/.claude/projects`, Codex logs in `~/.codex/sessions`, and Pi logs in `~/.pi/agent/sessions` (`$PI_CODING_AGENT_DIR` is honored). Tokens count input, output and cache. | empty charts |
+| Session header | Pi, Claude Code and Codex session logs | session details unavailable |
+| Session insights | Pi session logs only | empty charts |
 | Agents list | Herdr's own agent and terminal list | always available |
-| This machine | `/proc`, disk usage, and `nvidia-smi` for VRAM | VRAM row hidden without an NVIDIA GPU |
+| This machine | `/proc` (Linux) or `top`/`vm_stat`/`sysctl` (macOS), disk usage, `pmset` (macOS) or `/sys/class/power_supply` (Linux) for the battery, and `nvidia-smi` for VRAM | VRAM and battery rows hidden without them. Time left comes from macOS only. |
 | GitHub, PRs going quiet | `gh` CLI, logged in; lists open PRs and issues you own | shows the `gh` error |
-| Plan limits, quota runway | a local [9router](https://github.com/decolua/9router) gateway, using the CLI token it keeps in `~/.9router` (never printed or stored) | Plan limits, the runway card and the Refresh limits button are hidden |
+| Plan limits, quota runway | a local [9router](https://github.com/decolua/9router) gateway, using the CLI token it keeps in `~/.9router` (never printed or stored). Without 9router, the Usage Widget's `usage-current.json` (monthly percent and reset only) | panels hidden when neither source is set up |
 | Missions | [pi-subagents](https://github.com/nicobailon/pi-subagents) async run records in its temp folder | empty |
 | Strata incidents | a local Strata model server's `/health` and log | "No Strata server or log found" |
 
@@ -53,6 +55,7 @@ Clicking a session's last message jumps to it in Pi. That click runs `hc keys`, 
 
 Defaults suit one particular machine. Override them with environment variables set where `herdr-app` starts:
 
+- `FLEET_USAGE_WIDGET_FILE` (default `~/Library/Application Support/com.usagewidget.app/usage-current.json`)
 - `FLEET_9ROUTER_URL` (default `http://127.0.0.1:20128`) and `FLEET_9ROUTER_HOME` (default `~/.9router`)
 - `FLEET_STRATA_URL` (default `http://127.0.0.1:8090`) and `FLEET_STRATA_LOG` (default `~/repos/Strata/terminal/strata-qwen4-35b-a3b-compact.log`)
 - `PI_CODING_AGENT_DIR` and `PI_SUBAGENTS_TEMP_ROOT`, the same variables Pi and pi-subagents read
