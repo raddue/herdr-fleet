@@ -439,6 +439,36 @@ def quota_label(key):
     return key
 
 
+def gemini_limits():
+    """Manual snapshot only. Keep raw CLI output and account data out of Fleet."""
+    try:
+        # GUI launches may omit user bins and Homebrew from PATH.
+        bins = [os.path.expanduser('~/.local/bin'), '/opt/homebrew/bin', '/usr/local/bin']
+        exe = shutil.which('agy') or shutil.which('agy', path=os.pathsep.join(bins)) or 'agy'
+        result = subprocess.run([exe, 'usage', '--json'], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, check=True, timeout=12)
+        labels = {'Five Hour Limit Remaining': '5h', 'Weekly Limit Remaining': 'Weekly'}
+        found = {}
+        for line in json.loads(result.stdout)['response'].splitlines():
+            fields = line.split('\t')
+            if len(fields) != 4 or fields[0] != 'Gemini Models' or fields[1] not in labels:
+                continue
+            _, window, remaining, reset = fields
+            if not re.fullmatch(r'\d{1,3}(?:\.\d+)?%', remaining) or float(remaining[:-1]) > 100:
+                continue
+            if reset:
+                datetime.fromisoformat(reset.replace('Z', '+00:00'))
+            label = labels[window]
+            found[label] = dict(label=label, used=round(100 - float(remaining[:-1]), 2), resetAt=reset or None)
+        if found:
+            return dict(provider='gemini', quotas=[found[k] for k in ('5h', 'Weekly') if k in found])
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return dict(provider='gemini', quotas=[], error='Usage unavailable. Check agy usage.')
+
+
+def limits(get=None):
+    """Plan limits (5h, weekly) per active OAuth account, as 9router's Quota page shows them."""
 WIDGET_FILE = os.path.expanduser(os.environ.get("FLEET_USAGE_WIDGET_FILE") or
                                  "~/Library/Application Support/com.usagewidget.app/usage-current.json")
 
@@ -1017,7 +1047,7 @@ def subruns(runs=RUNS, terms=TERMINALS_JSON, parent=ppid_of):
 if __name__ == "__main__":
     out = (session(sys.argv[2], app=(sys.argv[3] if len(sys.argv) > 3 else "pi")) if sys.argv[1] == "session" else asks(sys.argv[2:]) if sys.argv[1] == "asks" else
            insights(cwds=sys.argv[2:]) if sys.argv[1] == "insights" else
-           {"usage": lambda: usage(others=OTHERS), "system": system, "github": github, "limits": limits, "missions": missions,
+           {"usage": lambda: usage(others=OTHERS), "system": system, "github": github, "limits": limits, "gemini": gemini_limits, "missions": missions,
             "insights": insights, "strata": strata, "runway": runway, "subruns": subruns}[sys.argv[1]]())
     if sys.argv[1] == "limits":
         try:

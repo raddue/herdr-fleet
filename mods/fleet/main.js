@@ -35,7 +35,7 @@ const alpha = (c, a) => (/^#[0-9a-f]{6}$/i.test(c) ? c + a : c);
 
 // The layout to return to: the one shown before the fleet, else main.
 // No 9router on this machine: plan limits and runway are hidden, not shown as errors.
-const noLimits = () => !!shared(KEY_LIMITS)?.absent;
+const noLimits = () => !!shared(KEY_LIMITS)?.absent && !shared(GEMINI_KEY);
 const backLayout = () => {
   const prev = shared("layout.previous");
   return typeof prev === "string" && prev !== "fleet" && layouts().includes(prev) ? prev : "main";
@@ -50,7 +50,21 @@ const openAgent = (a) => { run("agent.focus", { terminal: a.address }); showView
 // Pi runs fullscreen, so its transcript scrolls inside Pi, not in Herdr's scrollback.
 // Pi's own keys: ctrl+end follows the end, ctrl+shift+up jumps to the previous (= last) user message.
 const jumpToLast = (address) => exec("hc", ["keys", address, "ctrl+end", "ctrl+shift+up"]).catch(() => {});
-const cwdOf = (address) => terminals().find((x) => x.address === address)?.cwd ?? null;
+// Synchronous render only. Event handlers outside render always read fresh state.
+let frame;
+function snapshot() {
+  const rows = terminals(), children = new Map(), cwd = new Map();
+  for (const x of rows) {
+    cwd.set(x.address, x.cwd);
+    if (!x.parent || x.state !== "live") continue;
+    if (!children.has(x.parent)) children.set(x.parent, []);
+    children.get(x.parent).push(x);
+  }
+  return { rows, children, cwd, asks: shared(KEY_ASKS), runs: shared(KEY_SUBRUNS), statuses: new Map() };
+}
+const childrenOf = (p) => frame ? frame.children.get(p.address) ?? [] :
+  terminals().filter((x) => x.parent === p.address && x.state === "live");
+const cwdOf = (address) => (frame ? frame.cwd.get(address) : terminals().find((x) => x.address === address)?.cwd) ?? null;
 // agents() skips pane-less sub-agents (hc run children, e.g. a Khal's thanes); build them from terminals().
 // Tab label as the main layout's sheet-tabs mod shows it: a given name, else the agent's live title, else the program.
 const tabLabel = (tab, lead) => {
@@ -63,8 +77,11 @@ const tabLabel = (tab, lead) => {
 const everyone = (all) => [...all, ...all.flatMap(subsOf)];
 // Counts use each agent's own status, so a parent busy only through its workers is not counted twice.
 const countOf = (all, st) => everyone(all).filter((a) => (needsYou(a) ? "blocked" : a.status) === st).length;
-const subsOf = (p) => terminals().filter((x) => x.parent === p.address && x.state === "live" && x.status)
+const subsOf = (p) => childrenOf(p).filter((x) => x.status)
   .map((x) => ({ address: x.address, status: x.status, app: x.agent ?? x.app ?? x.program?.key ?? null, space_name: x.name ?? x.address, tab_name: `↳ ${p.space_name}`, pane_name: null, since: null, sub: true }));
+// Plain child terminals have no agent status, but belong alongside their parent's workers.
+const childTermsOf = (p) => childrenOf(p).filter((x) => !x.status)
+  .map((x) => ({ address: x.address, status: "idle", app: x.agent ?? x.app ?? x.program?.key ?? null, space_name: x.name ?? x.address, tab_name: `↳ ${p.space_name}`, pane_name: null, since: null, sub: true, term: true }));
 // Herdr shows a finished Pi as "done" even when it ended on a question, and Pi never reports
 // "blocked". The collector reads each session's last reply; those agents count as needing you.
 const KEY_ASKS = "fleet.asks"; // { cwd: true } from collect.py asks
@@ -73,9 +90,41 @@ const KEY_TOKRANGE = "fleet.tokRange"; // 1 | 7 | 14 | 30
 // Token groups from collect.py: a model prefix (cc/, cx/) or the Pi provider name.
 const PROVIDER_LABEL = { claude: "Claude", codex: "Codex", local: "Local (Strata)", "9router": "9router (other models)" };
 const KEY_LIMITS = "fleet.limits"; // collect.py limits: plan 5h/weekly use per account, with when it was read
+const GEMINI_KEY = "fleet.manualGemini";
+function planSnapshot() {
+  const L = shared(KEY_LIMITS), manual = shared(GEMINI_KEY);
+  if (!manual) return L;
+  const accounts = (L?.accounts ?? []).filter(a => PROVIDER_NAME[a.provider] !== "Gemini");
+  const quotas = (manual.quotas ?? []).filter(q => !q.resetAt || Date.parse(q.resetAt) > Date.now());
+  return { ...L, accounts: [...accounts, { ...manual, quotas, error: manual.error || (!quotas.length && "Refresh limits for current usage") }] };
+}
 const LIMITS_EVERY = 30 * 60 * 1000;
 const LIMITS_RETRY = 60 * 1000; // a read with an error (a provider briefly unavailable) is tried again sooner
 const PROVIDER_NAME = { claude: "Claude", codex: "Codex", "gemini-cli": "Gemini", gemini: "Gemini", antigravity: "Gemini" };
+const WINDOW_LABELS = ["5h", "Weekly"];
+const quotaGroups = (L) => {
+  const accounts = L?.accounts ?? [];
+  const totals = {}, seen = {};
+  for (const a of accounts) {
+    const base = PROVIDER_NAME[a.provider] ?? a.provider;
+    totals[base] = (totals[base] ?? 0) + 1;
+  }
+  return accounts.map((acct) => {
+    const base = PROVIDER_NAME[acct.provider] ?? acct.provider;
+    seen[base] = (seen[base] ?? 0) + 1;
+    const name = totals[base] > 1 ? `${base} (${seen[base]})` : base;
+    const quotas = acct.error ? [] : (acct.quotas ?? []);
+    const labels = quotas.some((q) => q?.label === "Monthly")
+      ? [...WINDOW_LABELS.filter((k) => quotas.some((q) => q?.label === k)), "Monthly"] : WINDOW_LABELS;
+    const windows = labels.map((label) => {
+      const q = quotas.find((x) => x?.label === label && typeof x.used === "number" && Number.isFinite(x.used));
+      return q
+        ? { label, available: true, used: Math.max(0, Math.min(100, q.used)), resetAt: q.resetAt ?? null }
+        : { label, available: false, used: null, resetAt: null };
+    });
+    return { provider: acct.provider, name, manual: Boolean(acct.at), at: acct.at ?? L.at ?? null, error: acct.error || null, windows };
+  });
+};
 const untilText = (iso) => {
   if (!iso) return "?";
   const ms = Date.parse(iso) - Date.now();
@@ -95,11 +144,16 @@ const parsePrompt = (text) => {
   for (const l of rows.slice(first)) { const m = optRe.exec(l); if (m) opts.push({ n: m[1], label: m[2] }); }
   return { lines: rows.slice(Math.max(0, first - 4), first), opts: opts.slice(0, 9) };
 };
-const needsYou = (a) => a.status === "blocked" || ((a.status === "done" || a.status === "idle") && a.app === "pi" && !!shared(KEY_ASKS)?.[cwdOf(a.address)]);
+const needsYou = (a) => a.status === "blocked" || ((a.status === "done" || a.status === "idle") && a.app === "pi" && !!(frame ? frame.asks : shared(KEY_ASKS))?.[cwdOf(a.address)]);
 const KEY_SUBRUNS = "fleet.subruns"; // { address: n } live pi-subagents runs per terminal (collect.py subruns)
 // A session counts as working while it, a Herdr worker under it, or one of its background subagents is.
-const busyBelow = (a) => !a.sub && (subsOf(a).some((k) => k.status === "working") || (shared(KEY_SUBRUNS)?.[a.address] ?? 0) > 0);
-const statusOf = (a) => (needsYou(a) ? "blocked" : a.status !== "working" && busyBelow(a) ? "working" : a.status);
+const busyBelow = (a) => !a.sub && (childrenOf(a).some((k) => k.status === "working") || ((frame ? frame.runs : shared(KEY_SUBRUNS))?.[a.address] ?? 0) > 0);
+const statusOf = (a) => {
+  if (frame?.statuses.has(a)) return frame.statuses.get(a);
+  const status = needsYou(a) ? "blocked" : a.status !== "working" && busyBelow(a) ? "working" : a.status;
+  frame?.statuses.set(a, status);
+  return status;
+};
 
 // The Stats page's heavier collector kinds: read only while that page shows, at most once a minute.
 const STATS_KINDS = ["missions", "insights", "strata", "runway"];
@@ -274,6 +328,22 @@ export default class Fleet extends View {
 
   // Plan limits change slowly and each read asks the providers, so only every 30 minutes
   // (or at once from the Refresh button, which clears the time).
+  refreshLimits(cx) {
+    this.loadLimits(cx, true);
+    if (this.busyGemini) return;
+    this.busyGemini = true;
+    cx.spawn(async () => {
+      try {
+        const r = await exec("python3", [this.script, "gemini"], { timeout: 16000 });
+        const data = JSON.parse(r.stdout);
+        if (r.code || !Array.isArray(data.quotas)) throw new Error("Invalid usage");
+        setShared(GEMINI_KEY, { ...data, at: Date.now() });
+      } catch {
+        setShared(GEMINI_KEY, { provider: "gemini", quotas: [], at: Date.now(), error: "Usage unavailable" });
+      } finally { this.busyGemini = false; }
+    });
+  }
+
   loadLimits(cx, force) {
     const L = shared(KEY_LIMITS), at = L?.at ?? 0;
     const failing = !!L && (!!L.error || (L.accounts ?? []).some((a) => a.error));
@@ -293,20 +363,27 @@ export default class Fleet extends View {
 
   // One bar per plan window: name, % used, time to reset.
   limitBars(t, compact) {
-    const L = shared(KEY_LIMITS);
+    const L = planSnapshot();
     if (!L) return [div().text_size(12).text_color(t.dim).child("Loading…")];
     if (L.error && !L.accounts?.length) return [div().text_size(11).text_color(t.blocked).child(`Plan limits need a local 9router or the Usage Widget: ${L.error}`)];
     const rows = [];
     for (const acct of L.accounts) {
       const name = PROVIDER_NAME[acct.provider] ?? acct.provider;
       if (acct.error) { rows.push(div().text_size(11).text_color(t.blocked).truncate().child(`${name}: ${acct.error}`)); continue; }
-      for (const q of acct.quotas) {
-        if (compact && q.label !== "5h" && q.label !== "Weekly" && q.label !== "Monthly") continue;
+      const qs = (acct.quotas ?? []).filter((q) => !compact || q.label === "5h" || q.label === "Weekly" || q.label === "Monthly");
+      if (!qs.length) { rows.push(div().text_size(11).text_color(t.dim).truncate().child(`${name}: unavailable`)); continue; }
+      for (const q of qs) {
+        if (typeof q?.used !== "number" || !Number.isFinite(q.used)) {
+          rows.push(h_flex().justify_between().text_size(12)
+            .child(div().text_color(t.muted).child(`${name} · ${q?.label ?? "?"}${acct.at ? ` · manual ${ago(acct.at)}` : ""}`))
+            .child(div().text_color(t.dim).child("unavailable")));
+          continue;
+        }
         const pct = Math.max(0, Math.min(100, q.used));
         const c = pct >= 90 ? t.blocked : pct >= 70 ? t.ansi3 : t.done;
         rows.push(v_flex().gap(3)
           .child(h_flex().justify_between().text_size(12)
-            .child(div().text_color(t.muted).child(`${name} · ${q.label}`))
+            .child(div().text_color(t.muted).child(`${name} · ${q.label}${acct.at ? ` · manual ${ago(acct.at)}` : ""}`))
             .child(h_flex().gap(8)
               .child(div().text_color(c).font_weight(600).child(`${pct}%`))
               .child(div().text_color(t.dim).child(`resets ${untilText(q.resetAt)}`))))
@@ -314,39 +391,58 @@ export default class Fleet extends View {
             .child(div().h_full().w(`${pct}%`).relative().rounded(3).child(glow(t.ansi6, c, 90)))));
       }
     }
-    rows.push(div().text_size(10).text_color(t.dim).child(`read ${ago(L.at) === "now" ? "just now" : ago(L.at) + " ago"} · every 30 min`));
+    rows.push(div().text_size(10).text_color(t.dim).child(L.at ? `read ${ago(L.at) === "now" ? "just now" : ago(L.at) + " ago"} · 9router every 30 min` : "manual limits only"));
     return rows;
   }
 
-  // Plan limits squeezed into the session header: one short bar per 5h/Weekly window, details on hover.
+  // Dedicated compact quota strip below the session title: grouped by provider (5h + Weekly),
+  // reset times on hover, unavailable windows shown honestly, scrollable on narrow widths.
   headerLimits(t) {
-    const L = shared(KEY_LIMITS);
-    if (!L?.accounts?.length) return div();
-    const items = [];
-    for (const acct of L.accounts) {
-      const name = PROVIDER_NAME[acct.provider] ?? acct.provider;
-      if (acct.error) continue;
-      for (const q of acct.quotas) {
-        if (q.label !== "5h" && q.label !== "Weekly" && q.label !== "Monthly") continue;
-        const pct = Math.max(0, Math.min(100, q.used));
-        const c = pct >= 90 ? t.blocked : pct >= 70 ? t.ansi3 : t.done;
-        items.push(h_flex().id(`hl-${acct.key}-${q.label}`).gap(6).items_center().flex_none()
-          .tooltip(`${name} · ${q.label}: ${pct}% used, resets ${untilText(q.resetAt)} · read ${ago(L.at) === "now" ? "just now" : ago(L.at) + " ago"}`)
-          .child(div().text_size(11).text_color(t.muted).child(`${name} ${q.label}`))
-          .child(div().h(5).w(56).bg(t.raised).rounded(3)
-            .child(div().h_full().w(`${pct}%`).relative().rounded(3).child(glow(t.ansi6, c, 90))))
-          .child(div().text_size(11).font_weight(600).text_color(c).child(`${pct}%`))
-          .child(div().text_size(11).text_color(t.dim).child(`↻ ${untilText(q.resetAt)}`)));
-      }
+    const L = planSnapshot();
+    if (!L) return null;
+    if (L.error && !L.accounts?.length) {
+      return h_flex().id("hdr-limits").w_full().min_w(0).gap(8).items_center().overflow_x_scroll()
+        .child(h_flex().id("hl-err").flex_none().gap(6).items_center().px(8).py(2).rounded(6)
+          .bg(t.surface).border(1).border_color(alpha(t.blocked, "55"))
+          .tooltip(`Plan limits unavailable: ${L.error}`)
+          .child(div().text_size(11).font_weight(600).text_color(t.muted).child("Plan limits"))
+          .child(div().text_size(11).text_color(t.blocked).child("unavailable")));
     }
-    return h_flex().id("hdr-limits").gap(16).items_center().flex_none().mr(8).children(items);
+    const groups = quotaGroups(L);
+    if (!groups.length) return null;
+    const items = groups.map((g, i) => {
+      const age = g.at ? `${g.manual ? "manual" : "read"} ${ago(g.at)}` : "";
+      const tip = [
+        age ? `${g.name} · ${age}` : g.name,
+        ...g.windows.map((w) => w.available ? `${w.label}: ${w.used}% used · resets ${untilText(w.resetAt)}` : `${w.label}: unavailable`),
+        ...(g.error ? [g.error] : []),
+      ].join("\n");
+      return h_flex().id(`hl-${i}`).flex_none().gap(8).items_center().px(10).py(2).rounded(4)
+        .bg(t.background).when(!!g.error, (el) => el.border(1).border_color(t.blocked))
+        .tooltip(tip)
+        .child(div().text_size(11).font_weight(600).text_color("#ebe6ff").child(g.name))
+        .children(g.windows.map((w) => {
+          if (!w.available) {
+            return h_flex().gap(4).items_center()
+              .child(div().text_size(10).text_color(t.dim).child(w.label))
+              .child(div().text_size(11).text_color(g.error ? t.blocked : t.dim).child("n/a"));
+          }
+          const c = w.used >= 90 ? t.blocked : w.used >= 70 ? t.ansi3 : t.muted;
+          return h_flex().gap(4).items_center()
+            .child(div().text_size(10).text_color(t.muted).child(w.label))
+            .child(div().h(4).w(28).bg(t.raised).rounded(2)
+              .child(div().h_full().w(`${w.used}%`).relative().rounded(2).child(glow(t.ansi4, w.used >= 70 ? c : t.ansi6, 90))))
+            .child(div().text_size(11).font_weight(600).text_color(c).child(`${w.used}%`));
+        }));
+    });
+    return h_flex().id("hdr-limits").w_full().min_w(0).gap(8).items_center().overflow_x_scroll().children(items);
   }
 
   // The agent the Work page shows: the one agent.focus chose, else the first.
   current() {
     const all = agents();
     const id = focused()?.agent;
-    const term = terminals().find((x) => x.address === id && x.state === "live"); // a plain shell started from +
+    const term = (frame?.rows ?? terminals()).find((x) => x.address === id && x.state === "live"); // a plain shell started from +
     return all.find((a) => a.address === id) ?? all.flatMap(subsOf).find((a) => a.address === id) ??
       (term ? { address: id, status: "idle", app: term.agent ?? null, space_name: term.name ?? id, tab_name: term.where ?? "", pane_name: null, since: null } : null) ??
       all[0] ?? null;
@@ -386,11 +482,20 @@ export default class Fleet extends View {
   }
 
   // ---- pieces ----
+  section(t, title, ink) {
+    return h_flex().items_center().gap(10).pt(4)
+      .child(div().text_size(12).font_weight(700).text_color(ink).child(title))
+      .child(div().flex_1().h(2).relative().child(glow(alpha(ink, "99"), alpha(ink, "00"), 90)));
+  }
+
   card(t, id, title, body, right) {
-    return v_flex().id(id).relative().bg(t.background).border(1).border_color(alpha(t.accent, "40")).rounded(10).p(14).gap(10).min_w(0)
-      .child(glow(alpha(t.raised, "cc"), alpha(t.background, "00"), 180))
-      .child(h_flex().justify_between().items_center().gap(12).flex_wrap()
-        .child(div().flex_shrink_0().text_size(12).font_weight(600).text_color(t.ansi6).child(title.toUpperCase()))
+    const ink = id.endsWith("-sys") || id === "c-lim" || id === "c-run" ? t.ansi3
+      : id.endsWith("-tok") || id === "c-act" ? t.ansi5 : t.ansi6;
+    return v_flex().id(id).bg(t.surface).border(1).border_color(alpha(t.accent, "44")).rounded(8).p(12).gap(9).min_w(0)
+      .child(h_flex().justify_between().items_center().gap(6).flex_wrap()
+        .child(h_flex().items_center().min_w(0).gap(7)
+          .child(div().w(3).h(14).rounded(1).bg(ink).flex_none())
+          .child(div().min_w(0).text_size(12).font_weight(700).text_color(ink).child(title.toUpperCase())))
         .child(right ?? div()))
       .children(Array.isArray(body) ? body : [body]);
   }
@@ -461,11 +566,11 @@ export default class Fleet extends View {
 
   kpi(t, id, title, value, sub, color, spark) {
     const c = color ?? t.accent;
-    return v_flex().id(id).relative().flex_1().min_w(140).bg(t.background).border(1).border_color(alpha(c, "66")).rounded(10).p(14).gap(6)
-      .child(glow(alpha(c, "26"), alpha(t.background, "00"), 180))
+    return v_flex().id(id).relative().flex_1().min_w(140).bg(t.background).border(1).border_color(alpha(c, "66")).rounded(8).p(12).gap(5)
+      .child(glow(alpha(c, "20"), alpha(t.background, "00"), 120))
       .child(div().text_size(11).font_weight(600).text_color(t.muted).child(title.toUpperCase()))
-      .child(div().text_size(32).font_weight(700).text_color(c).child(value))
-      .child(div().text_size(11).text_color(t.dim).truncate().child(sub))
+      .child(div().text_size(30).font_weight(700).text_color(c).child(value))
+      .child(div().text_size(11).text_color(t.muted).truncate().tooltip(sub).child(sub))
       .child(spark ?? div().h(28));
   }
 
@@ -489,11 +594,12 @@ export default class Fleet extends View {
   }
 
   agentRow(t, a, color) {
-    return h_flex().id(`ag-${a.address}`).gap(8).items_center().px(8).py(5).rounded(6)
+    return h_flex().id(`ag-${a.address}`).gap(8).items_center().px(8).py(5).rounded(4)
+      .when(color === t.blocked, (el) => el.bg(alpha(color, "20")))
       .hover((s) => s.bg(t.hover)).cursor_pointer()
       .tooltip(`${a.address} · ${a.title || a.app || ""} · click to open`)
       .on_click(() => openAgent(a))
-      .child(div().w(7).h(7).rounded(4).bg(color).flex_shrink_0())
+      .child(div().w(4).h(14).rounded(2).bg(color).flex_shrink_0())
       .child(harnessIcon(t, a))
       .child(div().w(150).flex_shrink_0().truncate().text_size(13).text_color(t.foreground).child(a.space_name))
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(a.pane_name ? `${a.tab_name} · ${a.pane_name}` : a.tab_name))
@@ -501,6 +607,13 @@ export default class Fleet extends View {
   }
 
   render(cx) {
+    const previous = frame;
+    frame = snapshot();
+    try { return this.renderPart(); }
+    finally { frame = previous; }
+  }
+
+  renderPart() {
     if (this.part === "bar") return this.renderBar();
     if (this.part === "session") return this.renderSession();
     if (this.part === "side") return this.renderSide();
@@ -614,14 +727,17 @@ export default class Fleet extends View {
       ]);
 
     return v_flex().id("fleet-root").size_full().bg(t.canvas).p(16).pt(4).gap(12).overflow_y_scrollbar()
+      .child(this.section(t, "01   /   Fleet overview", t.ansi6))
       .child(kpis)
       .child(h_flex().gap(12).items_start()
         .child(list)
         .child(v_flex().flex_1().gap(12).min_w(0).child(activity).child(tokens)))
+      .child(this.section(t, "02   /   Missions & operations", t.ansi5))
       .child(this.missionCard(t))
       .child(board)
       .child(h_flex().gap(12).items_start().child(github)
         .child(v_flex().gap(12).w(340).flex_shrink_0().when(!noLimits(), (el) => el.child(this.card(t, "c-lim", "Plan limits", this.limitBars(t, false)))).child(system)))
+      .child(this.section(t, "03   /   Session diagnostics", t.ansi3))
       .child(h_flex().gap(12).items_start().child(this.flightCard(t)).when(!noLimits(), (el) => el.child(v_flex().w(340).flex_shrink_0().child(this.runwayCard(t)))))
       .child(h_flex().gap(12).items_start().child(this.ttfcCard(t)).child(this.toolsCard(t)).child(this.cliffCard(t)))
       .child(h_flex().gap(12).items_start().child(this.roleCard(t)).child(this.cacheCard(t)))
@@ -648,7 +764,7 @@ export default class Fleet extends View {
   }
 
   head(t, cols) {
-    return h_flex().gap(8).px(6).text_size(10).font_weight(600).text_color(t.dim)
+    return h_flex().gap(8).px(6).py(4).rounded(4).bg(t.background).text_size(10).font_weight(600).text_color(t.muted)
       .children(cols.map(([text, w]) => (w ? div().w(w).flex_shrink_0() : div().flex_1().min_w(0)).child(text)));
   }
 
@@ -886,25 +1002,29 @@ export default class Fleet extends View {
     const n = (st) => countOf(all, st);
     const w = appWindow();
     const lit = (id) => (id === "work" ? view !== "stats" : view === id); // a session tab shows on the Work layout
-    const tab = (id, label) => div().id(`tab-${id}`).px(14).py(5).rounded(6).text_size(12).font_weight(600).cursor_pointer()
+    const tab = (id, label) => div().id(`tab-${id}`).px(12).py(5).rounded(4).text_size(12).font_weight(600).cursor_pointer()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()) // the bar drags the window; a press here is a click
-      .text_color(lit(id) ? t.accent_foreground : t.muted)
-      .when(lit(id), (el) => el.bg(t.accent)) // a gradient layer ignores rounded corners, so solid here
+      .text_color(lit(id) ? t.background : t.muted)
+      .when(lit(id), (el) => el.bg(t.ansi6)) // a gradient layer ignores rounded corners, so solid here
       .when(!lit(id), (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .on_click(() => showView(id))
       .child(label);
-    const chip = (st, label) => h_flex().gap(5).items_center().px(8).py(3).rounded(10).bg(t.raised)
-      .child(div().w(7).h(7).rounded(4).bg(t[st])).child(div().text_size(11).text_color(t.muted).child(`${label} ${n(st)}`));
+    const chip = (st, label) => h_flex().gap(6).items_center().px(7).py(3).rounded(4)
+      .bg(n(st) ? alpha(t[st], st === "blocked" ? "30" : "14") : t.surface)
+      .child(div().text_size(11).text_color(n(st) ? t.foreground : t.muted).child(label))
+      .child(div().text_size(13).font_weight(700).text_color(n(st) ? t[st] : t.muted).child(String(n(st))));
     return v_flex().size_full().bg(t.canvas)
       .child(h_flex().flex_1().items_center().justify_between().px(16).gap(12)
         .when(w?.platform === "macos" && !w.fullscreen, (el) => el.pl(84))
         .child(h_flex().flex_1().min_w(0).gap(14).items_center()
-          .child(div().flex_none().text_size(20).font_weight(800).text_color(t.accent).child("FLEET"))
+          .child(h_flex().flex_none().gap(3).items_center()
+            .children([t.ansi6, t.accent, t.ansi5].map((ink, i) => div().w(3).h(9 + i * 5).rounded(1).bg(ink)))
+            .child(div().ml(4).text_size(18).font_weight(800).text_color(t.foreground).child("FLEET")))
           .child(h_flex().gap(4).p(3).rounded(8).bg(t.surface).child(tab("work", "Work")).child(tab("stats", "Stats")))
           .child(this.spaceTabs(t)))
         .child(h_flex().flex_none().gap(6).items_center()
           .child(chip("blocked", "Needs you")).child(chip("working", "Working")).child(chip("done", "Done"))
-          .when(!noLimits(), (el) => el.child(this.button(t, "refresh", "Refresh limits", (cx) => this.loadLimits(cx, true))))
+          .child(this.button(t, "refresh", "Refresh limits", (cx) => this.refreshLimits(cx)))
           .child(this.button(t, "back", "Back to Herdr", () => run("layout.switch", { name: backLayout() })))
           .when(w?.buttons, (el) => el
             .child(this.button(t, "min", "−", () => run("window.minimize")))
@@ -926,7 +1046,7 @@ export default class Fleet extends View {
       const lead = allPanes.find((p) => p.tab === c.id && p.program?.agent) ?? allPanes.find((p) => p.tab === c.id && p.terminal);
       const on = onTerminal ? c.active : c.id === curPane?.tab, ink = on ? t.accent : t.muted, prog = lead?.program;
       return h_flex().id(`st-${c.id}`).gap(7).items_center().px(10).py(5).rounded(6).flex_none().text_size(12.5).cursor_pointer()
-        .text_color(ink).when(on, (el) => el.bg(t.raised).font_medium()).when(!on, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .text_color(ink).when(on, (el) => el.bg(alpha(t.accent, "25")).font_medium()).when(!on, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)))
         .tooltip(`${space.name} · tab ${c.index}`)
         .on_mouse_down("left", stop)
         .on_click(() => { run("tab.select", { id: c.id }); if (lead?.program?.agent) openAgent({ address: lead.terminal }); else showView("term"); })
@@ -958,9 +1078,11 @@ export default class Fleet extends View {
     const model = s?.model ?? "";
     const ctxMax = /\[1m\]|1m/i.test(model) ? 1e6 : /haiku/i.test(model) ? 2e5 : /^(cc\/)?claude/.test(model) ? 1e6 : /^(cx\/)?(gpt|codex)/.test(model) ? 4e5 : 131072;
     const ctxPct = s?.context ? Math.min(100, (s.context / ctxMax) * 100) : 0;
-    const stat = (k, v, c) => v_flex().gap(2)
-      .child(div().text_size(10).font_weight(600).text_color(t.dim).child(k))
-      .child(div().text_size(14).font_weight(600).text_color(c ?? t.foreground).truncate().child(v));
+    const ink = "#ebe6ff";
+    const caption = (k) => div().text_size(10).font_weight(600).text_color(t.muted).child(k);
+    const stat = (k, v) => v_flex().flex_none().gap(2)
+      .child(caption(k))
+      .child(div().text_size(14).font_weight(600).text_color(ink).child(v));
     // A plain terminal tab has no agent: name its own space, not the last agent shown.
     const sp = spaces().find((x) => x.active), tb = sp?.tabs.find((c) => c.active);
     if (stackActive(layout()) === "term" && tb && !agents().some((x) => x.tab === tb.id))
@@ -972,27 +1094,29 @@ export default class Fleet extends View {
           .child(div().flex_1())
           .child(div().text_size(11).text_color(t.dim).child(sp.folder ?? "")));
     if (!a) return v_flex().size_full().bg(t.canvas).p(16).child(div().text_color(t.dim).child("No agents. Start one and it shows here."));
-    return v_flex().id("sess-root").size_full().bg(t.canvas).px(16).pt(12).pb(10).gap(8)
-      .child(h_flex().gap(12).items_center()
-        .child(div().w(12).h(12).rounded(6).bg(color[st]).when(st === "working", (el) => el.loop("opacity", { from: 0.35, to: 1, period: 1200 })))
-        .child(div().text_size(22).font_weight(700).text_color(t.foreground).child(a.space_name))
-        .child(div().text_size(13).text_color(t.muted).child(`${a.tab_name}${a.pane_name ? " · " + a.pane_name : ""}`))
-        .child(div().px(8).py(2).rounded(10).bg(alpha(color[st], "33")).text_size(11).font_weight(600).text_color(color[st]).child(a.since ? `${label} · ${ago(a.since)}` : label))
+    const limits = !noLimits() ? this.headerLimits(t) : null;
+    return v_flex().id("sess-root").size_full().min_w(0).bg(t.surface).px(16).pt(6).pb(6).gap(5)
+      .child(h_flex().min_w(0).gap(9).items_center()
+        .child(div().size(8).rounded(4).flex_shrink_0().bg(color[st]).when(st === "working", (el) => el.loop("opacity", { from: 0.35, to: 1, period: 1200 })))
+        .child(div().min_w(0).truncate().tooltip(a.space_name).text_size(18).font_weight(700).text_color(ink).child(a.space_name))
+        .child(div().flex_shrink_0().px(8).py(2).rounded(10).bg(alpha(color[st], "18")).text_size(11).font_weight(600).text_color(st === "idle" ? t.muted : color[st]).child(a.since ? `${label} · ${ago(a.since)}` : label))
+        .child(div().min_w(0).truncate().text_size(13).text_color(t.muted).child(`Tab ${a.tab_name}${a.pane_name ? " · " + a.pane_name : ""}`))
         .child(div().flex_1())
-        .when(!noLimits(), (el) => el.child(this.headerLimits(t)))
-        .child(div().text_size(11).text_color(t.dim).child(`${a.address} · ${cwdOf(a.address) ?? ""}`)))
-      .child(h_flex().gap(28).items_end()
-        .child(stat("MODEL", model || (a.app ?? "?"), t.ansi6))
-        .child(stat("THINKING", s?.thinking ?? "–", t.ansi5))
-        .child(v_flex().gap(4).w(220)
-          .child(h_flex().justify_between()
-            .child(div().text_size(10).font_weight(600).text_color(t.dim).child("CONTEXT"))
-            .child(div().text_size(11).text_color(t.foreground).child(s?.context ? `${fmt(s.context)} · ${ctxPct.toFixed(0)}%` : "–")))
-          .child(div().h(6).w_full().bg(t.raised).rounded(3)
-            .child(div().h_full().w(`${ctxPct}%`).relative().rounded(3).child(glow(t.ansi6, ctxPct > 80 ? t.blocked : t.accent, 90)))))
-        .child(stat("SESSION TOKENS", s ? fmt(s.tokens) : "–", t.ansi3))
+        .child(div().min_w(0).truncate().text_size(11).text_color(t.muted).child(`${a.address} · ${cwdOf(a.address) ?? ""}`)))
+      .child(h_flex().id("sess-metrics").w_full().min_w(0).overflow_x_scroll().gap(22).items_start()
+        .child(stat("MODEL", model || (a.app ?? "?")))
+        .child(stat("THINKING", s?.thinking ?? "–"))
+        .child(v_flex().flex_1().min_w(176).gap(2)
+          .child(caption("CONTEXT"))
+          .child(h_flex().items_center().gap(10)
+            .child(div().flex_1().h(6).bg(t.raised).rounded(3)
+              .child(div().h_full().w(`${ctxPct}%`).relative().rounded(3).child(glow(t.ansi6, ctxPct > 80 ? t.blocked : t.accent, 90))))
+            .child(div().flex_none().text_size(14).font_weight(600).text_color(ctxPct > 80 ? t.blocked : ink)
+              .child(s?.context ? `${fmt(s.context)} · ${ctxPct.toFixed(0)}%` : "–"))))
+        .child(stat("SESSION TOKENS", s ? fmt(s.tokens) : "–"))
         .child(stat("TURNS", s ? String(s.turns) : "–")))
-      .child(div().id("sess-prompt").text_size(12).line_height("18px").text_color(t.muted).truncate()
+      .when(Boolean(limits), (el) => el.child(limits))
+      .child(div().id("sess-prompt").border_t(1).border_color(t.border).pt(2).text_size(12).line_height("18px").text_color(t.muted).truncate()
         .when(!!s?.prompt && a.app === "pi", (el) => el.cursor_pointer().hover((x) => x.text_color(t.foreground)).tooltip("Jump to this message").on_click(() => jumpToLast(a.address)))
         .child(s?.prompt ? `▸ ${s.prompt.replace(/\s+/g, " ")}` : got?.error ?? (SESSION_APPS.includes(a.app) ? "Loading session…" : `No session log for ${a.app ?? "this agent"}`)));
   }
@@ -1007,10 +1131,10 @@ export default class Fleet extends View {
     const days = u?.days ?? [];
     const tokDay = (d) => sum(u?.tokens?.[d]);
     const today = days[days.length - 1];
-    const mini = (k, v, c) => v_flex().flex_1().relative().p(10).rounded(8).border(1).border_color(alpha(c, "55")).bg(t.background).gap(2)
+    const mini = (k, v, c) => v_flex().flex_1().relative().p(8).rounded(6).border(1).border_color(alpha(c, "55")).bg(t.background).gap(2)
       .child(glow(alpha(c, "22"), alpha(t.background, "00"), 180))
       .child(div().text_size(10).font_weight(600).text_color(t.dim).child(k))
-      .child(div().text_size(20).font_weight(700).text_color(c).child(v));
+      .child(div().text_size(22).font_weight(700).text_color(c).child(v));
     const folded = shared(KEY_FOLDED) ?? {};
     const fold = (addr) => setShared(KEY_FOLDED, { ...folded, [addr]: !folded[addr] || undefined });
     // Tabs of one space share its name. The newest one is named and renamed by its own tab, so renaming it leaves the space (and the older session) alone.
@@ -1020,24 +1144,25 @@ export default class Fleet extends View {
     const onShell = stackActive(layout()) === "term" && !!tb0 && !all.some((x) => x.tab === tb0.id); // viewing a plain terminal: no agent row is "current"
     const row = (a, kids = []) =>
       h_flex().id(`sd-${a.address}`).gap(8).items_center().px(8).py(6).rounded(6).cursor_pointer().when(a.sub || later(a), (el) => el.ml(18).py(4))
+        .when(statusOf(a) === "blocked", (el) => el.bg(alpha(t.blocked, "20")))
         .when(a.address === cur?.address && !onShell, (el) => el.bg(t.selected).border(1).border_color(alpha(t.accent, "88")))
         .hover((x) => x.bg(t.hover))
         .tooltip(a.sub ? `${a.address} · show here` : `${a.address} · show here · right-click to rename`)
         .on_click(() => openAgent(a))
         .when(!a.sub, (el) => el.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); run(later(a) ? "tab.rename" : "space.rename", later(a) ? { id: a.tab } : { id: a.space }); }))
-        .child(div().w(7).h(7).rounded(4).flex_shrink_0().bg(color[statusOf(a)]))
+        .child(div().w(4).h(a.sub ? 10 : 15).rounded(2).flex_shrink_0().bg(color[statusOf(a)]))
         .child(harnessIcon(t, a))
         .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(later(a) ? a.tab_name : a.space_name))
         .when(kids.length > 0, (el) => el.child(h_flex().id(`fold-${a.address}`).gap(3).items_center().px(5).py(1).rounded(4).flex_shrink_0()
           .bg(alpha(t.accent, "22")).hover((x) => x.bg(alpha(t.accent, "44")))
-          .tooltip(folded[a.address] ? `Show ${kids.length} sub-agents` : `Hide ${kids.length} sub-agents`)
+          .tooltip(folded[a.address] ? `Show ${kids.length} children` : `Hide ${kids.length} children`)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((_e, cx) => { cx.stop_propagation(); fold(a.address); })
           .child(svg(`mods/workspace-chrome/chevron-${folded[a.address] ? "right" : "down"}.svg`).size(10).text_color(t.accent))
           .child(div().text_size(11).text_color(color[kids.some((k) => statusOf(k) === "blocked") ? "blocked" : kids.some((k) => statusOf(k) === "working") ? "working" : "idle"]).child(String(kids.length)))))
         .child(div().flex_shrink_0().text_size(11).text_color(t.dim).child(a.sub ? a.address : later(a) || a.tab_name === a.space_name ? ago(a.since) : `${a.tab_name} · ${ago(a.since)}`));
     // Plain terminals (no agent) in every space: click shows its tab on the terminal page.
-    const live = new Set(terminals().filter((x) => x.state === "live").map((x) => x.address)); // an exited shell leaves its pane behind
+    const live = new Set((frame?.rows ?? terminals()).filter((x) => x.state === "live" && !x.parent).map((x) => x.address)); // an exited shell leaves its pane behind
     const shells = panes().filter((p) => p.terminal && live.has(p.terminal) && !p.status && !p.program?.agent);
     const shellRow = (p, nested) => h_flex().id(`sh-${p.pane}`).gap(8).items_center().px(8).py(6).rounded(6).cursor_pointer().hover((x) => x.bg(t.hover))
       .when(nested, (el) => el.ml(18).py(4))
@@ -1051,13 +1176,17 @@ export default class Fleet extends View {
     const spaceHasAgent = (p) => all.some((x) => x.space === spaceOfTab(p.tab)?.id && !later(x));
     const orphans = shells.filter((p) => !spaceHasAgent(p)); // spaces with no agent keep a Terminals list
     const shellRows = orphans.length ? [div().px(8).pt(8).pb(2).text_size(10).font_weight(600).text_color(t.dim).child(`TERMINALS · ${orphans.length}`), ...orphans.map((p) => shellRow(p))] : [];
-    const rows = STATUSES.flatMap((st) => all.filter((a) => !later(a) && statusOf(a) === st.id).sort((a, b) => (b.since ?? 0) - (a.since ?? 0))
-      .flatMap((a) => {
-        const kids = [...subsOf(a), ...all.filter((x) => later(x) && x.space === a.space)]; // worktree workers, then extra tabs of this space
+    const rows = STATUSES.flatMap((st) => {
+      const group = all.filter((a) => !later(a) && statusOf(a) === st.id).sort((a, b) => (b.since ?? 0) - (a.since ?? 0));
+      if (!group.length) return [];
+      const heading = this.section(t, `${st.label} · ${group.length}`, color[st.id]);
+      return [heading, ...group.flatMap((a) => {
+        const kids = [...subsOf(a), ...childTermsOf(a), ...all.filter((x) => later(x) && x.space === a.space)]; // worktree workers, then extra tabs of this space
         // A folded parent still shows a sub-agent that needs you.
         const own = shells.filter((p) => spaceOfTab(p.tab)?.id === a.space).map((p) => shellRow(p, true)); // its plain terminals nest under the space
         return [row(a, kids), ...kids.filter((k) => !folded[a.address] || statusOf(k) === "blocked").map((k) => row(k)), ...own];
-      }));
+      })];
+    });
     return v_flex().id("side-root").size_full().overflow_y_scrollbar().bg(t.canvas).p(12).pl(4).gap(10)
       .child(h_flex().gap(8)
         .child(mini("NEEDS YOU", String(countOf(all, "blocked")), t.blocked))
@@ -1104,7 +1233,7 @@ export default class Fleet extends View {
   }
 
   button(t, id, label, onClick) {
-    return div().id(`btn-${id}`).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).px(10).py(4).rounded(6).border(1).border_color(t.border).text_size(12).text_color(t.muted)
+    return div().id(`btn-${id}`).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).px(9).py(4).rounded(4).border(1).border_color(id === "refresh" ? alpha(t.ansi6, "75") : t.border).text_size(12).text_color(id === "refresh" ? t.ansi6 : t.muted)
       .hover((s) => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
       .on_click((_e, cx) => onClick(cx))
       .child(label);
