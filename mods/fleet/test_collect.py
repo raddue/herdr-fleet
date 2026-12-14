@@ -196,12 +196,12 @@ assert collect.limits(get=lambda p: (_ for _ in ()).throw(OSError("refused")), w
 
 # ---- tokens from Claude Code and Codex logs ----
 with tempfile.TemporaryDirectory() as tmp:
-    cl, cx, cache = os.path.join(tmp, "claude", "-Users-me-software-factory"), os.path.join(tmp, "codex", "2026", "12", "07"), os.path.join(tmp, "c.json")
+    cl, cx, cache = os.path.join(tmp, "claude", "-Users-me-sample-app"), os.path.join(tmp, "codex", "2026", "12", "07"), os.path.join(tmp, "c.json")
     os.makedirs(cl); os.makedirs(cx)
     now = datetime.fromisoformat("2026-12-07T23:00:00+00:00").timestamp()
     d7 = day("2026-12-07T10:00:00Z")
     def cc(ts, mid, i, o, cw=0, cr=0, model="claude-opus-5-5", kind="assistant"):
-        return line(type=kind, timestamp=ts, cwd="/Users/me/software-factory",
+        return line(type=kind, timestamp=ts, cwd="/Users/me/sample-app",
                     message={"id": mid, "role": kind, "model": model,
                              "usage": {"input_tokens": i, "output_tokens": o, "cache_creation_input_tokens": cw, "cache_read_input_tokens": cr}})
     cp = os.path.join(cl, "s.jsonl")
@@ -215,14 +215,14 @@ with tempfile.TemporaryDirectory() as tmp:
         return line(timestamp=ts, type="event_msg", payload={"type": "token_count", "info": {"total_token_usage": {"total_tokens": total}}})
     xp = os.path.join(cx, "rollout-a.jsonl")
     with open(xp, "w") as f:
-        f.write(line(timestamp="2026-12-07T09:00:00Z", type="session_meta", payload={"cwd": "/Users/me/pathfinder"}))
+        f.write(line(timestamp="2026-12-07T09:00:00Z", type="session_meta", payload={"cwd": "/Users/me/example-tools"}))
         f.write(tc("2026-12-07T09:01:00Z", 100))
         f.write(tc("2026-12-07T09:01:01Z", 100))  # repeated event: no new tokens
         f.write(line(timestamp="2026-12-07T09:01:02Z", type="event_msg", payload={"type": "token_count", "info": None}))
         f.write(tc("2026-12-07T09:02:00Z", 250))
     out = collect.usage(os.path.join(tmp, "none"), cache, now=now, others=[(os.path.join(tmp, "claude"), "claude"), (os.path.join(tmp, "codex"), "codex")])
     assert out["tokens"][d7] == {"claude": 1118, "codex": 250}, out
-    assert out["activity"][d7] == {"software-factory": 2, "pathfinder": 2}, out  # project from cwd, not the folder name
+    assert out["activity"][d7] == {"sample-app": 2, "example-tools": 2}, out  # project from cwd, not the folder name
     # Appended lines are added once, including a repeat of the last message id across the read boundary.
     with open(cp, "a") as f:
         f.write(cc("2026-12-07T10:00:05Z", "m2", 1, 5))
